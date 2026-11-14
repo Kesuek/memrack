@@ -218,8 +218,10 @@ class VecBackend:
     # of a provider already configured in Hermes (Nous Portal inference API,
     # ollama-cloud via a custom provider, a self-hosted llama.cpp /v1) and set
     # `embedding_api_key_env` to the SAME env var the provider profile expects.
-    # Keys resolve through the secret scope first (multiplex law), env fallback
-    # for single-home sessions. Dimension changes = empty the vec store (
+    # Keys resolve through the secret scope ONLY (multiplex law: a refused
+    # scope never falls through to os.environ — PR #154152 round-3); the env
+    # read survives only when no Hermes tree is alongside (standalone runs).
+    # Dimension changes = empty the vec store (
     # idx_meta carries model + dim, no live re-index).
     def _resolve_embedder(self):
         style = (self._provider_config.get("embedding_endpoint") or "ollama")
@@ -235,13 +237,17 @@ class VecBackend:
             return ""
         try:
             from agent.secret_scope import get_secret
-            try:
-                return str(get_secret(key_env) or "")
-            except Exception:
-                pass   # unbound scope / missing registration: single-home env read below
         except ImportError:
-            pass       # no Hermes tree alongside the plugin (third-party reviewer runs)
-        return os.environ.get(key_env, "")
+            return os.environ.get(key_env, "")   # no Hermes tree: standalone runs only
+        try:
+            return str(get_secret(key_env) or "")
+        except Exception:
+            # Scope refused (e.g. UnscopedSecretError on a multiplexed gateway
+            # — core raises it ON PURPOSE so a plugin cannot read another
+            # profile's key from the shared process env). NEVER read
+            # os.environ around that wall: return "" and report the gap
+            # (PR #154152 round-3).
+            return ""
 
     def _probe(self):
         try:
@@ -278,6 +284,11 @@ class VecBackend:
         import urllib.request
         headers = {"Content-Type": "application/json"}
         key = self._api_key(key_env)
+        if key_env and not key:
+            self._vec_gap = ("embedding key %r unavailable (secret scope "
+                             "refused or env unset) — no Authorization "
+                             "header sent" % key_env)
+            return False
         if key:
             headers["Authorization"] = "Bearer " + key
         try:
@@ -293,6 +304,7 @@ class VecBackend:
             return False
         self._vec_gap = ""
         return True
+
 
     def _embed(self, texts, timeout=300):
         import urllib.request

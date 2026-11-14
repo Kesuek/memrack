@@ -100,6 +100,50 @@ def test_api_key_reads_named_env_var(monkeypatch):
     assert _vb()._api_key("VEC_TEST_KEY") == ""
 
 
+def _stub_secret_scope(monkeypatch, behaviour):
+    """Inject a fake agent.secret_scope (works with or without the Hermes tree)."""
+    import types
+
+    def get_secret(name, default=None):
+        return behaviour(name, default)
+
+    stub = types.ModuleType("agent.secret_scope")
+    stub.get_secret = get_secret
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", stub)
+
+
+def test_api_key_refused_scope_never_reads_env(monkeypatch):
+    """PR #154152 round-3: a refused secret scope (UnscopedSecretError on a
+    multiplexed gateway) must NOT fall through to os.environ — core raises on
+    purpose so a plugin cannot read another profile's key."""
+    _stub_secret_scope(
+        monkeypatch,
+        lambda name, default=None: (_ for _ in ()).throw(
+            RuntimeError("UnscopedSecretError: no scope installed")))
+    monkeypatch.setenv("VEC_TEST_KEY", "sk-bypass")   # sits in the shared env
+    vb = _vb()
+    assert vb._api_key("VEC_TEST_KEY") == ""          # NOT "sk-bypass"
+
+
+def test_probe_openai_gaps_when_key_unavailable(monkeypatch):
+    """Key env configured but the secret scope refuses → honest env_gap BEFORE
+    any HTTP call; no header-less request goes out."""
+    _stub_secret_scope(
+        monkeypatch,
+        lambda name, default=None: (_ for _ in ()).throw(RuntimeError("refused")))
+    monkeypatch.delenv("VEC_TEST_KEY", raising=False)
+
+    def no_http(*a, **k):
+        raise AssertionError("probe must not hit HTTP with an unavailable key")
+
+    monkeypatch.setattr("urllib.request.urlopen", no_http)
+    vb = _vb({"embedding_endpoint": "openai",
+              "embedding_base_url": "https://x.example/v1",
+              "embedding_api_key_env": "VEC_TEST_KEY"})
+    assert vb._probe_openai("https://x.example/v1", "VEC_TEST_KEY") is False
+    assert "VEC_TEST_KEY" in vb._vec_gap and "unavailable" in vb._vec_gap
+
+
 # ── ollama path unchanged ──
 
 def test_ollama_probe_unchanged(tmp_path, monkeypatch):
@@ -150,6 +194,7 @@ def test_openai_probe_401_names_the_key_env(monkeypatch):
     vb = _vb({"embedding_endpoint": "openai",
               "embedding_base_url": "https://x.example/v1",
               "embedding_api_key_env": "VEC_TEST_KEY"})
+    _stub_secret_scope(monkeypatch, lambda name, default=None: "sk-wrong")  # key present, just invalid
     _fake_urlopen(monkeypatch, status=401)
     assert vb._probe() is False
     assert "401" in vb._vec_gap and "VEC_TEST_KEY" in vb._vec_gap

@@ -417,7 +417,9 @@ no embedding calls, no cold start. The built-in `vec` backend (opt-in over the
   endpoint (`embedding_base_url` = the base_url of a provider already
   configured in Hermes, e.g. the Nous Portal inference API, a self-hosted
   llama.cpp `/v1`; `embedding_api_key_env` = the NAME of the env var holding
-  the key, resolved through the Hermes secret scope first). Keys never live in
+  the key, resolved through the Hermes secret scope only — a refused scope
+  never falls back to the process env (multiplex law); the probe reports
+  `embedding key '<NAME>' unavailable` as the env_gap instead). Keys never live in
   config.yaml. A different embedding model/dimension needs the vec store
   re-ingested (`idx_meta` carries model + dimension — no live re-index).
 - limits: an INDEPENDENT corpus — only what was ingested is in; pdf needs
