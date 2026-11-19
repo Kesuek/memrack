@@ -123,6 +123,27 @@ carries card prose (`best_for`/`limits` stay in `cards` — the token law: the
 slot costs a flat handful of tokens per active backend). The slot rides every
 answer path, including zero-hit and honest-error searches.
 
+### The session warm buffer (opt-in relevance layer, T-05x)
+
+`session_buffer: true` activates an in-memory, SESSION-SCOPED warm buffer
+over already-recalled hits: every full-rack `memrack_search` answer seeds
+it (score 10, −1 per turn via `queue_prefetch`, re-find ONLY through fresh
+backend results, 0 = evicted); a full-rack search whose query overlaps a
+buffered topic (Jaccard gate over the entries' seed queries, threshold
+0.5, entries below score 3 are never served) is answered from the buffer
+BEFORE any fan-out — marked `cached: true` with a `buffer` slot (matched
+count + similarity) and a rack_status whose participation reason names the
+cache-aside hit. NO heat burns from buffer hits, no fan-out runs from the
+buffer, and the buffer is NEVER a rack backend (a copy layer: no own
+store, no own truth — the Floor law keeps derived indexes off the base
+plate). Invalidation: `memrack_write`/memory-mirror writes drop the
+written backend's entries; a membership rebuild clears the buffer
+entirely; switching the toggle OFF drops the instance (a re-enable starts
+EMPTY). `memrack_buffer_read` is the read-only introspection surface (the
+obsolescence view — low score = was hot, no longer — and the dig-hint
+view — persistently high scores = topics that keep returning); it answers
+an honest `{error: "session buffer is off"}` when the toggle is off.
+
 ### Cards on delta, status always
 
 The FULL card prose leaves the provider only on a membership delta: the first

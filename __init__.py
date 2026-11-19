@@ -121,6 +121,24 @@ def _docking_machine_module():
     return mod
 
 
+def _session_buffer_module():
+    """The session-buffer module (buffer.py beside THIS file), spec-path
+    resolved and cached one-copy per process — the SAME convention
+    `_config_surface_module` / `_docking_machine_module` carry."""
+    import sys
+    mod = sys.modules.get("memrack_session_buffer")
+    if mod is not None:
+        return mod
+    target = Path(__file__).resolve().parent / "buffer.py"
+    spec = importlib.util.spec_from_file_location("memrack_session_buffer", target)
+    if spec is None or spec.loader is None:
+        raise ImportError("session buffer not resolvable beside the provider core")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["memrack_session_buffer"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _is_machine_shim(path) -> bool:
     """Whether one backends.d code file carries the machine's generated-shim
     provenance header (the remove/orphan law's trust anchor). An unresolvable
@@ -1126,7 +1144,15 @@ class _MemrackBase:
         exactly like an initialize member). Cards, active target and the
         park/error surfaces follow the NEW stand; the rack_status slot
         reflects the new participation automatically (it reads the
-        live cards). A rebuild NEVER touches the config stores."""
+        live cards). A rebuild NEVER touches the config stores. The
+        session buffer clears on a rebuild: membership deltas change what
+        the buffered copies even mean (T-05x invalidation law)."""
+        buf = self._session_buffer_live()
+        if buf is not None:
+            try:
+                buf.clear()
+            except Exception:
+                pass
         enabled = self._enabled_builtins_from_config()
         discovered = discover_backends(self._hermes_home,
                                        enabled_builtins=enabled)
@@ -1222,7 +1248,8 @@ class _MemrackBase:
 
     # the four tool paths the runtime-switch law serves
     _LIVE_MEMBERSHIP_TOOLS = ("memrack_search", "memrack_write",
-                              "memrack_vec_add", "memrack_status")
+                              "memrack_vec_add", "memrack_status",
+                              "memrack_buffer_read")
 
     def _cards_now(self) -> dict:
         """Rack cards rebuilt ON CALL from the live rack (the same logic the
@@ -1368,6 +1395,7 @@ class _MemrackBase:
         out = backend.on_memory_write(action, target, content, metadata=metadata,
                                       session_id=session_id or self._session_id)
         self._log_route("memory_write:%s" % action, str(target), backend.name)
+        self._buffer_invalidate(backend.name)   # mirrored writes invalidate the buffer too
         # catalog docks with a RECORDED forward decision receive the write
         # mirror too (the docking machine only records it when the write
         # semantics are compatible; docks whose card says nothing receive
@@ -1557,6 +1585,19 @@ class _MemrackBase:
         return self._forward("on_delegation", **kwargs)
 
     def queue_prefetch(self, query, *, session_id=""):
+        # the buffer's turn tick: the decay ALWAYS runs when the buffer is
+        # on (cheap, in-memory — scores must move with the conversation even
+        # when no seeding happens). The tick NEVER runs a fan-out: the
+        # buffer seeds from ACTIVE searches (the expensive path already
+        # paid), never from a turn-tick search — a background fan-out here
+        # would tax every turn up to seconds (the Stufe-C measurement) for
+        # a query the agent never asked.
+        buf = self._session_buffer_live()
+        if buf is not None:
+            try:
+                buf.tick_turn()
+            except Exception:
+                pass    # the tick never breaks the hook contract
         return self._forward("queue_prefetch", query,
                              session_id=session_id or self._session_id)
 
@@ -1733,6 +1774,12 @@ class _MemrackBase:
                               "description": "pdf-only: limit to the first N pages"},
                 }, "required": ["source_ref"], "additionalProperties": False,
             },
+            "memrack_buffer_read": {
+                "type": "object", "properties": {
+                    "limit": {"type": "integer", "default": 12},
+                },
+                "required": [], "additionalProperties": False,
+            },
             "memrack_card_review": {
                 "type": "object", "properties": {
                     "backend": {"type": "string",
@@ -1761,6 +1808,11 @@ class _MemrackBase:
             self._ensure_live_membership()
         if tool_name == "memrack_search":
             return self._tool_search(args)
+        if tool_name == "memrack_buffer_read":
+            # T-05x: read-only introspection of the session warm buffer —
+            # obsolescence view + dig hints, never a search substitute.
+            return json.dumps(self._tool_buffer_read(args), indent=2,
+                              ensure_ascii=False)
         if tool_name == "memrack_write":
             return self._tool_write(args)
         if tool_name == "memrack_import":
@@ -1899,6 +1951,71 @@ class _MemrackBase:
         return out
 
     # ── search: fan-out + ONE fusion rule (the fusion law) ──
+    # ── session warm buffer (T-05x stage B) ─────────────────────────────
+    # An in-memory, session-scoped relevance layer over ALREADY-RECALLED
+    # hits: decay 10 → −1/turn → 0 = evict, re-find only through FRESH
+    # backend results, served as a marked cache-aside before the fan-out.
+    # A copy layer — never a rack backend (no own store/truth, no RRF
+    # double-count), never on base-db (the Floor law), no heat, no
+    # background fan-out (the Stufe-C measurement: a tick search would tax
+    # every turn up to seconds for a query the agent never asked).
+
+    _session_buffer = None   # class attr: absent until first live use
+
+    def _buffer_enabled(self) -> bool:
+        return bool((self._config or {}).get("session_buffer"))
+
+    def _session_buffer_live(self):
+        """The live buffer or None: OFF drops the instance entirely (a
+        re-enable starts EMPTY — stale entries never outlive their
+        switch), ON lazily creates the session-scoped instance. Read per
+        call so the config toggle acts on the next call (the live
+        membership law's per-request spirit)."""
+        if not self._buffer_enabled():
+            self._session_buffer = None
+            return None
+        if self._session_buffer is None:
+            try:
+                self._session_buffer = _session_buffer_module().SessionBuffer()
+            except Exception as exc:
+                _LOG.warning("memrack session buffer unavailable: %s", exc)
+                return None
+        return self._session_buffer
+
+    def _buffer_invalidate(self, backend=None) -> None:
+        """Best-effort invalidation from the write paths (never breaks the
+        write answer)."""
+        buf = self._session_buffer_live()
+        if buf is None:
+            return
+        try:
+            buf.invalidate_targets(backend)
+        except Exception:
+            pass
+
+    def _tool_buffer_read(self, args) -> dict:
+        buf = self._session_buffer_live()
+        if buf is None:
+            return {
+                "error": "session buffer is off",
+                "hint": "enable it with session_buffer: true in the memrack "
+                        "config (plugins.memrack) — it warms from searches "
+                        "of THIS session only.",
+                "enabled": False,
+            }
+        try:
+            limit = int(args.get("limit") or 12)
+        except (ValueError, TypeError):
+            limit = 12
+        out = buf.summary(limit=max(1, min(limit, 32)))
+        out["enabled"] = True
+        out["note"] = ("read-only view of THIS session's warm buffer — "
+                       "decay 10 → −1/turn → 0 = evicted; a low score "
+                       "marks results that went obsolete, a persistently "
+                       "high score marks a topic worth digging into. "
+                       "Fresh recall stays memrack_search's job.")
+        return out
+
     def _tool_search(self, args):
         started = time.time()
         query = str(args.get("query") or "").strip()
@@ -1938,6 +2055,35 @@ class _MemrackBase:
                                "rack_status": self._rack_status_slot(
                                    cards, skipped="rejected: unknown mode %r" % mode)},
                               ensure_ascii=False)
+
+        # the cache-aside gate (session warm buffer, T-05x): a full-rack
+        # search whose query overlaps a buffered topic (Jaccard gate) is
+        # served from the buffer BEFORE any fan-out runs — the expensive
+        # backend call for this topic was already paid this session. The
+        # answer is marked `cached` (may lag store state; writes
+        # invalidate) and NO heat is touched from it. A miss falls through
+        # to the normal fan-out, which re-seeds the buffer below.
+        buf = self._session_buffer_live()
+        if buf is not None and backend_wish is None and mode == "all":
+            entries, sim = buf.lookup(query)
+            if entries:
+                hits = buf.serve_hits(entries)
+                for h in hits:
+                    h["cached"] = True
+                ms = int((time.time() - started) * 1000)
+                return json.dumps({
+                    "query": query, "mode": mode, "backend": None,
+                    "ms": ms, "results": hits, "engine_errors": [],
+                    "cached": True, "buffer": {
+                        "matched": len(hits), "similarity": sim,
+                        "note": "served from the session warm buffer — "
+                                "no fan-out ran; for fresh results search "
+                                "again or use a more specific query"},
+                    "rack_status": self._rack_status_slot(
+                        cards, skipped="served from the session warm buffer "
+                                       "(no fan-out ran)",
+                        reason="cache-aside hit (similarity %.2f)" % sim),
+                }, indent=2, ensure_ascii=False)
 
         runs, engine_errors, vec_backlog = [], [], 0
         ran: dict = {}           # backend -> modes whose fan-out ran (hit or zero)
@@ -1983,6 +2129,16 @@ class _MemrackBase:
         merged = self._rrf_merge(runs, limit)
         ms = int((time.time() - started) * 1000)
         self._touch_facts(merged)
+        # the buffer's seed: every full-rack answer lands here with fresh
+        # scores (the expensive backend calls are already paid — repeats
+        # and refined follow-up queries of this topic are served from the
+        # buffer until the decay retires them). Heat stays a real-search
+        # exclusive; the seed itself never touches it.
+        if buf is not None and backend_wish is None:
+            try:
+                buf.seed(merged, query)
+            except Exception:
+                pass    # the seed never breaks the search answer
         result = {"query": query, "mode": mode, "backend": backend_wish,
                   "ms": ms, "results": merged, "engine_errors": engine_errors,
                   "rack_status": self._rack_status_slot(
@@ -2211,6 +2367,7 @@ class _MemrackBase:
             return json.dumps({"error": "write failed: %s: %s" % (type(exc).__name__, exc)},
                               ensure_ascii=False)
         self._log_route("memrack_write", kind, backend.name)
+        self._buffer_invalidate(backend.name)   # a write makes the buffered copies stale
         result = dict(result)
         cards = self._cards_now()   # additive in-flow slot: the rack cards, rebuilt fresh
         if cards:
@@ -2288,6 +2445,16 @@ class _MemrackBase:
             "pending_docks": self._rescan_dock(),
             "session_id": self._session_id,
         })
+        # the session warm buffer's honest view (T-05x): ON = the decay
+        # state (turn, size, top entries by remaining score — the
+        # obsolescence/dig-hint view); OFF = the absence, never a silent zero.
+        if self._buffer_enabled():
+            buf = self._session_buffer_live()
+            if buf is not None:
+                out["session_buffer"] = buf.summary(limit=8)
+                out["session_buffer"]["enabled"] = True
+        else:
+            out["session_buffer"] = {"enabled": False}
         # The uninstall-grace surface (honest, never a silent absence):
         # docked-but-inactive cards whose provider install left the house —
         # with the flag, the kept-until note and the RETENTION countdown —
@@ -2341,9 +2508,21 @@ _TOOL_DESCRIPTIONS = {
                     "install that left the house parks its card instead (the uninstall grace: "
                     "kept until the dock_retention_days retention — default 14 days — then "
                     "removed with a per-file backup; a re-install restores it).",
+    "memrack_buffer_read": "Read the session's warm memory buffer: results recalled during "
+                           "THIS conversation, scored by recency (each hit starts at 10 and "
+                           "loses 1 point per turn; re-found results regain points; 0 = "
+                           "evicted). Read-only introspection — no fan-out, no backend "
+                           "queries, no heat touching, no charge. Use it to (a) spot results "
+                           "that have gone obsolete (low score = was hot earlier, no longer "
+                           "part of the current focus) and (b) find threads worth digging "
+                           "into (persistently high scores = topics that keep returning "
+                           "across turns). For actual recall with fresh backend results use "
+                           "memrack_search — the buffer is a relevance view over "
+                           "already-recalled hits, never a substitute; hits are marked "
+                           "cached and may lag store state.",
     "memrack_card_review": "Confirm one docked provider's PROPOSED card after the chat "
                            "agreement: sets the reviewed best_for/limits texts VERBATIM "
-                           "(backend=<dock name>), clears the draft marker and records one "
+                            "(backend=<dock name>), clears the draft marker and records one "
                            "chat-confirm revision. An unknown backend or empty texts is an "
                            "honest error; a reviewed card is drift-recheck-immun.",
 }

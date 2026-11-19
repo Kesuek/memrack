@@ -216,6 +216,16 @@ _STATIC_FIELDS = (
         inline=True,
     ),
     ProviderField(
+        key="session_buffer", label="Session warm buffer", kind=KIND_BOOL,
+        default="false",
+        description="Warm in-memory buffer over this session's search "
+                    "results (decay 10 → −1/turn → 0 = evicted): repeat and "
+                    "refined searches of a known topic are served instantly "
+                    "(marked cached); memrack_buffer_read shows the "
+                    "obsolescence/dig-hint view. Off = no buffer at all",
+        inline=True,
+    ),
+    ProviderField(
         key="embedding_model", label="Embedding model", kind=KIND_TEXT,
         default="nomic-embed-text", group="vec",
         description="Ollama embedding model for the optional vec engine",

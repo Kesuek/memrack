@@ -53,7 +53,7 @@ pytest.importorskip(
 
 _SCHEMA_PATH = _ROOT / "config_schema.py"
 _STATIC_KEYS = ("backend", "auto_enable", "search_top_k",
-                "embedding_model", "ollama_host")
+                "session_buffer", "embedding_model", "ollama_host")
 
 
 def _exec_schema(module_name):
@@ -116,7 +116,7 @@ def test_declared_schema_carries_live_membership_toggles(tmp_path, monkeypatch):
     import dataclasses
 
     # the family appended additively: toggles + dock_want, static order kept
-    assert _STATIC_KEYS == tuple(f.key for f in mod.CONFIG_SCHEMA.fields[:5])
+    assert _STATIC_KEYS == tuple(f.key for f in mod.CONFIG_SCHEMA.fields[:6])
     for name, expect in (("base-db", "true"), ("limbic", "true"),
                          ("state-episodic", "true"), ("vec", "false"),
                          ("wiki", "false")):
@@ -195,6 +195,19 @@ _BASE_STATIC = [
         "info": "", "scope": "host",
     },
     {
+        "key": "session_buffer", "label": "Session warm buffer",
+        "kind": "bool", "default": "false",
+        "description":
+            "Warm in-memory buffer over this session's search results "
+            "(decay 10 → −1/turn → 0 = evicted): repeat and refined "
+            "searches of a known topic are served instantly (marked "
+            "cached); memrack_buffer_read shows the obsolescence/dig-hint "
+            "view. Off = no buffer at all",
+        "placeholder": "", "options": (), "env_key": None,
+        "aliases": (), "env_fallbacks": (), "inline": True, "group": "",
+        "info": "", "scope": "host",
+    },
+    {
         "key": "embedding_model", "label": "Embedding model", "kind": "text",
         "default": "nomic-embed-text",
         "description": "Ollama embedding model for the optional vec engine",
@@ -223,9 +236,9 @@ def test_declared_static_five_fields_are_byte_identical(tmp_path, monkeypatch):
     mod = _load_schema(tmp_path, monkeypatch, module_name="_t037_static",
                        config_json={})
     import dataclasses
-    first_five = [dataclasses.asdict(f) for f in mod.CONFIG_SCHEMA.fields[:5]]
-    assert first_five == _BASE_STATIC, first_five
-    assert _STATIC_KEYS == tuple(f.key for f in mod.CONFIG_SCHEMA.fields[:5])
+    first_six = [dataclasses.asdict(f) for f in mod.CONFIG_SCHEMA.fields[:6]]
+    assert first_six == _BASE_STATIC, first_six
+    assert _STATIC_KEYS == tuple(f.key for f in mod.CONFIG_SCHEMA.fields[:6])
 
 
 # ── (c) the key law: no special characters, bool kind ───────────────────────
@@ -295,7 +308,7 @@ def test_declared_schema_degrades_honestly_and_shares_seams(
     assert sys.modules["memrack_config_surface"] is cs
     keys2 = {f.key for f in mod2.CONFIG_SCHEMA.fields}
     assert "dock_want" not in keys2, keys2        # the failed block degrades
-    assert set(_STATIC_KEYS) <= keys2, keys2      # the static six stay
+    assert set(_STATIC_KEYS) <= keys2, keys2      # the static set stays
     assert _toggle_keys(mod2.CONFIG_SCHEMA), "the toggle block still renders"
 
 

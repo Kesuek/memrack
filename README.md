@@ -72,6 +72,16 @@ Docs: [`docs/concept.md`](docs/concept.md) (why memrack), [`docs/backend-guide.m
       one copy the cards are built from) plus `participation` for THIS query
       (`searched` | `skipped` | `gap`), sorted deterministically, no card texts
       (the token law: the card prose stays in `cards`)
+- [x] session warm buffer (opt-in, `session_buffer: true`): an in-memory,
+      session-scoped relevance layer over already-recalled hits — every search
+      answer seeds the buffer (score 10, −1 per turn, re-find only through
+      FRESH backend results, 0 = evicted); a full-rack search whose query
+      overlaps a buffered topic (Jaccard gate) is served from the buffer
+      BEFORE any fan-out (marked `cached`, no heat). `memrack_buffer_read` is
+      the read-only introspection surface: the obsolescence view (low score =
+      was hot, no longer) and the dig-hint view (persistently high score = a
+      topic that keeps returning). A copy layer — never a rack backend, never
+      on base-db; writes/mirrors invalidate, membership rebuilds clear
 - [x] Built-in `wiki` backend wrapping wiki-memory (opt-in migration bridge, default parked) —
       now with a page search engine (`WikiIndex`, stdlib-only: stat-first
       mtime/size pass — unchanged pages are never read —, L<n>-targets, snippets)
