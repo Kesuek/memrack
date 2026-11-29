@@ -23,10 +23,21 @@ embeddings are the only model contact. PDFs need the OPTIONAL dep pypdf —
 fail loud with an install hint when it is missing, and fail loud when a pdf
 extraction yields no text.
 
+Async ingest (T-053, opt-in via ``vec_ingest_async``): sources above the
+64-chunk sync threshold (C4) enter the ``ingest_jobs`` queue in this store
+(schema_version 3) and a lazy daemon worker per backend instance embeds
+batch-wise, committing row + checkpoint (idx_meta ``src_progress:<ref>`` =
+{"done","total","job"}) per batch — a death mid-source loses at most the
+open batch, a resume re-embeds from the committed boundary (C2/C5: 3
+attempts, then terminal failed; abandoned running rows requeue at
+initialize). Default OFF: without the flag every path is byte-identical to
+the synchronous ingest.
+
 Membership: off by default (``vec_in_rack`` toggle); when disabled the rack
 has zero Ollama contact and zero cold start.
 """
 
+import calendar
 import hashlib
 import json
 import logging
@@ -44,7 +55,11 @@ PLUGIN_NAME = "vec"
 _EMBED_MODEL = "nomic-embed-text"
 _OLLAMA_HOST = "http://127.0.0.1:11434"
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"   # T-053: + ingest_jobs (the async ingest queue), idempotent bump
+
+_SYNC_CHUNK_LIMIT = 64      # T-053 C4: chunks_est <= 64 stays synchronous (also flag on)
+_STALE_RUNNING_S = 15 * 60  # T-053 C5: a 'running' row untouched for 15 min is abandoned
+_MAX_ATTEMPTS = 3           # T-053 C5: 3 attempts, then terminal failed
 
 _SENTENCE = re.compile(r"[^.!?\n]*[.!?…]+[\"')\]]?\s*")
 
@@ -90,6 +105,29 @@ def _sidecar_context(path, source_ref, max_chars=280):
 def _utcnow_iso():
     """UTC-Z with microseconds — the cross-store chronology law."""
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "%06dZ" % (time.time() % 1 * 1e6)
+
+
+def _cfg_truthy(value):
+    """The store/writer law for toggles: bool or "true"/"false" strings."""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("true", "yes", "on", "1")
+
+
+def _job_age_seconds(ts):
+    """Seconds since one of our UTC-Z stamps; None when unparseable (a
+    foreign-format row is never called stale by the 15-min sweep — only the
+    initialize recovery, which runs with no living worker, requeues then).
+    The house format glues the six micro digits to the seconds (no dot)."""
+    s = str(ts).strip().rstrip("Z")
+    if len(s) > 19 and s[-6:].isdigit():
+        s = s[:19] + "." + s[-6:]          # glued micros → dotted form
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return max(0.0, time.time() - calendar.timegm(time.strptime(s, fmt)))
+        except ValueError:
+            continue
+    return None
 
 
 def _sha256(text):
@@ -171,6 +209,13 @@ class VecBackend:
         self._vec_gap = "not initialized"
         self._batch = 32
         self._ledger_path: Path | None = None
+        # T-053 (async ingest queue): flag default OFF (C1) — no worker, no
+        # queue entry, byte-identical ingest while off.
+        self._async_enabled = False
+        self._worker: threading.Thread | None = None
+        self._worker_stop = threading.Event()
+        self._job_attempts: dict = {}
+        self._retry_delay = 2.0   # seconds between C5 attempts (linear backoff, capped)
 
     # ── lifecycle ──
     def initialize(self, session_id="", hermes_home=None, provider_config=None, **kwargs):
@@ -181,6 +226,9 @@ class VecBackend:
             self._batch = max(1, int(self._provider_config.get("vec_backfill_batch") or 32))
         except (TypeError, ValueError):
             self._batch = 32
+        # T-053 C1: the async ingest flag — default OFF, no env var, no new
+        # config surface beyond this key.
+        self._async_enabled = _cfg_truthy(self._provider_config.get("vec_ingest_async"))
         base = Path(hermes_home or (Path.home() / ".hermes")) / "plugin-data" / "memrack"
         base.mkdir(parents=True, exist_ok=True)
         import urllib.parse
@@ -211,6 +259,14 @@ class VecBackend:
             self._vec_gap = "extension/store setup failed: %s" % exc
             _LOG.warning("vec backend degraded: %s", exc)
         self._log_state()
+        if self._async_enabled:
+            # T-053 C5/C3: recover abandoned jobs, then wake the lazy worker
+            # (it parks itself when the embedder is down — jobs wait queued).
+            self._worker_stop.clear()
+            requeued = self._requeue_stuck_running()
+            if requeued:
+                _LOG.info("vec async: %d abandoned running job(s) requeued", requeued)
+            self._start_worker()
 
     def _log_state(self):
         if self._vec_ok:
@@ -219,6 +275,10 @@ class VecBackend:
             _LOG.warning("vec backend unavailable: %s", self._vec_gap)
 
     # ── store upgrade (T-047): vecchunks + chunk_heat + version marker ──
+    # T-053 (C2): schema_version 3 adds the ``ingest_jobs`` queue table —
+    # idempotent (fresh stores are born at the current version, older ones
+    # bump exactly once); the migration is embedder-independent and runs on
+    # every initialize regardless of the flag (the table costs one row set).
     def _upgrade_store(self):
         with self._lock:
             self._store.executescript(
@@ -234,7 +294,17 @@ class VecBackend:
                 "  chunk_id INTEGER PRIMARY KEY,"
                 "  heat INTEGER NOT NULL DEFAULT 0);"
                 "CREATE TABLE IF NOT EXISTS idx_meta ("
-                "  key TEXT PRIMARY KEY, value TEXT);")
+                "  key TEXT PRIMARY KEY, value TEXT);"
+                "CREATE TABLE IF NOT EXISTS ingest_jobs ("
+                "  id INTEGER PRIMARY KEY,"
+                "  source_ref TEXT NOT NULL UNIQUE,"
+                "  path TEXT,"
+                "  text TEXT,"
+                "  chunk_chars INTEGER, chunk_overlap INTEGER,"
+                "  state TEXT NOT NULL CHECK (state IN"
+                "    ('queued','running','done','failed')),"
+                "  chunks_done INTEGER DEFAULT 0, chunks_total INTEGER DEFAULT 0,"
+                "  error TEXT, created_at TEXT, updated_at TEXT);")
             row = self._store.execute(
                 "SELECT value FROM idx_meta WHERE key='schema_version'").fetchone()
             if row is None:
@@ -244,6 +314,10 @@ class VecBackend:
                 self._store.execute(
                     "INSERT INTO idx_meta(key, value) VALUES('version_law', ?)",
                     ("t047-vec-autonomous",))
+            elif str(row[0]) != _SCHEMA_VERSION:
+                self._store.execute(
+                    "UPDATE idx_meta SET value = ? WHERE key = 'schema_version'",
+                    (_SCHEMA_VERSION,))
             self._store.commit()
 
     # ── embedder probe / embedding ──
@@ -507,6 +581,13 @@ class VecBackend:
                             chunk_overlap=chunk_overlap or 0)
         if not chunks:
             return {"status": "empty", "source_ref": source_ref, "chunks": 0}
+        # T-053 C4: with the async flag on, sources above the sync threshold
+        # enter the ingest queue instead of racing the call timeout — the
+        # worker embeds batch-wise with checkpoints. Small docs stay sync
+        # (no tempo loss, also flag on); deduped refs never queue.
+        if self._async_enabled and len(chunks) > _SYNC_CHUNK_LIMIT:
+            return self._enqueue_job(source_ref, text, path,
+                                     chunk_chars, chunk_overlap, len(chunks))
         if path is not None:
             header = _sidecar_context(path, source_ref)
             if header:
@@ -549,6 +630,308 @@ class VecBackend:
             self._store.commit()
         return {"status": "ingested", "source_ref": source_ref,
                 "chunks": len(chunks), "replaced": len(old_ids)}
+
+    # ── T-053: the async ingest queue (C2/C3/C4/C5) ──
+    # The tool call RETURNS after taking the job; a lazy daemon worker per
+    # backend instance embeds batch-wise and commits row + checkpoint in ONE
+    # transaction per batch (idx_meta ``src_progress:<ref>`` =
+    # {"done","total","job"}) — a death mid-source loses at most the open
+    # batch, a resume re-embeds from the committed boundary. The worker
+    # operates strictly on the store initialize() bound to THIS home (the
+    # connection it touches IS self._store — no env lookups, no unbound
+    # reads; HX002/HX012 law). DB access follows the house lock discipline:
+    # short critical sections under self._lock, never held across an embed.
+    def _start_worker(self):
+        """C3: lazy daemon worker, ONE per backend instance; respawns on the
+        next enqueue/recovery whenever it has exited (queue drained or the
+        embedder-gap park)."""
+        if self._worker_stop.is_set():
+            return
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(target=self._worker_loop,
+                                        name="memrack-vec-ingest", daemon=True)
+        self._worker.start()
+
+    def _worker_loop(self):
+        while not self._worker_stop.is_set():
+            self._requeue_stuck_running()          # C5: sweep before every cycle
+            job = self._claim_next_queued()
+            if job is None:
+                return   # queue drained (or embedder gap) — respawn on demand
+            try:
+                self._process_job(job)
+            except Exception as exc:               # one job must never kill the worker
+                _LOG.warning("vec async: job %s crashed out of band: %s: %s",
+                             job.get("id"), type(exc).__name__, exc)
+                self._attempt_fail(job, "worker crash: %s: %s"
+                                    % (type(exc).__name__, exc))
+
+    def _requeue_stuck_running(self):
+        """C5 recovery: 'running' rows without a living worker go back to
+        'queued'. At initialize (no worker of this instance alive yet) every
+        running row is abandoned by construction — one worker per home, a
+        cross-process double-run is not a v1 target. Inside a worker cycle
+        only rows untouched for 15 min are swept (the embed timeout is 5 min;
+        a live job refreshes updated_at per batch) — a live job is never
+        stomped."""
+        if self._store is None:
+            return 0
+        worker_live = self._worker is not None and self._worker.is_alive()
+        with self._lock:
+            rows = self._store.execute(
+                "SELECT id, updated_at FROM ingest_jobs WHERE state = 'running'"
+            ).fetchall()
+            ids = []
+            for jid, updated_at in rows:
+                age = _job_age_seconds(updated_at)
+                if not worker_live or (age is not None and age > _STALE_RUNNING_S):
+                    ids.append(jid)
+            if not ids:
+                return 0
+            self._store.executemany(
+                "UPDATE ingest_jobs SET state = 'queued', updated_at = ?"
+                " WHERE id = ? AND state = 'running'",
+                [(_utcnow_iso(), jid) for jid in ids])
+            self._store.commit()
+            return len(ids)
+
+    def _claim_next_queued(self):
+        """Oldest queued row → state 'running' (atomic under the lock). the
+        claim gate is _vec_ok: no ready embedder, no attempts burned — jobs
+        wait honestly queued until the next ready initialize."""
+        if self._store is None or not self._vec_ok:
+            return None
+        with self._lock:
+            row = self._store.execute(
+                "SELECT id, source_ref, path, text, chunk_chars, chunk_overlap,"
+                " COALESCE(chunks_done, 0) FROM ingest_jobs"
+                " WHERE state = 'queued' ORDER BY id LIMIT 1").fetchone()
+            if row is None:
+                return None
+            self._store.execute(
+                "UPDATE ingest_jobs SET state = 'running', updated_at = ?"
+                " WHERE id = ?", (_utcnow_iso(), row[0]))
+            self._store.commit()
+            return {"id": row[0], "source_ref": row[1], "path": row[2],
+                    "text": row[3], "chunk_chars": row[4],
+                    "chunk_overlap": row[5], "chunks_done": row[6]}
+
+    def _enqueue_job(self, source_ref, text, path, chunk_chars, chunk_overlap,
+                     chunks_est):
+        """C4: take the job, answer queued AT ONCE —
+        {"status": "queued", "source_ref", "job_id", "chunks_est", "queue_len"}.
+        Re-ingest of the same source_ref REPLACES the row (no duplicates).
+        The text rides as the enqueue-time snapshot — the containment-checked
+        read the queue decision was made on: chunk boundaries, the dedupe
+        hash and a pages-limited pdf extraction all stay exactly as the
+        caller asked (the frozen DDL carries no pages column; a file changed
+        after enqueue lands via a later normal re-add). Path stays in its own
+        column; the checkpoint-carrying resume is the job-id-keyed rule in
+        _checkpoint_done."""
+        assert self._store is not None
+        now = _utcnow_iso()
+        with self._lock:
+            self._store.execute(
+                "INSERT OR REPLACE INTO ingest_jobs(source_ref, path, text,"
+                " chunk_chars, chunk_overlap, state, chunks_done, chunks_total,"
+                " error, created_at, updated_at)"
+                " VALUES(?, ?, ?, ?, ?, 'queued', 0, ?, NULL, ?, ?)",
+                (source_ref, str(path) if path is not None else None, text,
+                 chunk_chars or 1200, chunk_overlap or 0, chunks_est, now, now))
+            self._store.execute(
+                "DELETE FROM idx_meta WHERE key = ?", ("src_progress:" + source_ref,))
+            job_id = self._store.execute(
+                "SELECT id FROM ingest_jobs WHERE source_ref = ?",
+                (source_ref,)).fetchone()[0]
+            queue_len = self._store.execute(
+                "SELECT COUNT(*) FROM ingest_jobs WHERE state = 'queued'"
+            ).fetchone()[0]
+            self._store.commit()
+        self._start_worker()
+        _LOG.info("vec async: job %d queued for %r (%d chunks est., queue %d)",
+                  job_id, source_ref, chunks_est, queue_len)
+        return {"status": "queued", "source_ref": source_ref, "job_id": job_id,
+                "chunks_est": chunks_est, "queue_len": queue_len}
+
+    def _process_job(self, job):
+        """Worker body: derive chunks from the job's OWN text (deterministic —
+        same text + same chunk params ⇒ same boundaries), reconcile the
+        checkpoint, embed batch-wise, commit per batch."""
+        jid, ref = job["id"], job["source_ref"]
+        try:
+            text = job["text"] or ""
+            if not str(text).strip() and job["path"]:
+                # the row lost its text: fallback re-read (containment re-checked)
+                text = self._read_source(job["path"])
+            text = str(text or "")
+            chunks = [] if not text.strip() else chunk_text(
+                text, chunk_chars=job["chunk_chars"] or 1200,
+                chunk_overlap=job["chunk_overlap"] or 0)
+            if not chunks:
+                self._job_finish_empty(jid, ref)
+                return
+            if job["path"] is not None:
+                header = _sidecar_context(job["path"], ref)   # T-051 header parity
+                if header:
+                    chunks = ["[%s] %s" % (header, c) for c in chunks]
+            total = len(chunks)
+            done = self._checkpoint_done(jid, ref, total)
+            with self._lock:
+                self._store.execute(
+                    "UPDATE ingest_jobs SET chunks_total = ?, chunks_done = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (total, done, _utcnow_iso(), jid))
+                self._store.commit()
+            import sqlite_vec   # proven importable by the claim gate
+            for start in range(done, total, self._batch):
+                window = chunks[start:start + self._batch]
+                got = self._embed(window)   # NO lock held across the embed call
+                if len(got) != len(window):
+                    raise RuntimeError("embedding count mismatch: %d != %d"
+                                       % (len(got), len(window)))
+                self._job_commit_batch(jid, ref, chunks, got, start, total)
+        except Exception as exc:
+            self._attempt_fail(job, "%s: %s" % (type(exc).__name__, exc))
+            return
+        self._job_finalize(jid, ref, text, total)
+
+    def _checkpoint_done(self, jid, ref, total):
+        """Committed chunks from a previous attempt of THIS job (C2 resume):
+        trusted only when the checkpoint names this job id AND matches the
+        freshly derived chunk count — a replaced job or changed content
+        renders the old boundary meaningless (fresh start; the batch-0
+        replace deletes the stale partial rows)."""
+        with self._lock:
+            row = self._store.execute(
+                "SELECT value FROM idx_meta WHERE key = ?",
+                ("src_progress:" + ref,)).fetchone()
+        try:
+            ck = json.loads(row[0]) if row else None
+        except (TypeError, ValueError):
+            ck = None
+        if not isinstance(ck, dict) or ck.get("job") != jid:
+            return 0
+        try:
+            done, ck_total = int(ck.get("done") or 0), int(ck.get("total") or 0)
+        except (TypeError, ValueError):
+            return 0
+        if ck_total != total or not (0 <= done <= total):
+            return 0
+        return done
+
+    def _job_commit_batch(self, jid, ref, chunks, vecs, start, total):
+        """Upsert THIS batch + advance row and checkpoint in ONE committed
+        transaction (C2: already-embedded batches are never re-embedded —
+        the checkpoint's done IS a committed batch boundary by construction)."""
+        assert self._store is not None
+        import sqlite_vec
+        end = start + len(vecs)
+        ts = _utcnow_iso()
+        with self._lock:
+            if start == 0:
+                old_ids = [r[0] for r in self._store.execute(
+                    "SELECT id FROM vecchunks WHERE source_ref = ?",
+                    (ref,)).fetchall()]
+                self._store.execute("DELETE FROM vecchunks WHERE source_ref = ?", (ref,))
+                if old_ids:
+                    self._store.executemany("DELETE FROM chunk_heat WHERE chunk_id = ?",
+                                            [(i,) for i in old_ids])
+                    self._store.execute(
+                        "DELETE FROM facts_vec2 WHERE rowid NOT IN (SELECT id FROM vecchunks)")
+            next_id = self._store.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM vecchunks").fetchone()[0] + 1
+            for i, (chunk, vec) in enumerate(zip(chunks[start:end], vecs)):
+                cid = next_id + i
+                self._store.execute(
+                    "INSERT OR REPLACE INTO vecchunks(id, source_ref, chunk_idx,"
+                    " content, hash, ts) VALUES(?, ?, ?, ?, ?, ?)",
+                    (cid, ref, start + i, chunk, _sha256(chunk), ts))
+                self._store.execute(
+                    "INSERT OR REPLACE INTO facts_vec2(rowid, embedding) VALUES(?, ?)",
+                    (cid, sqlite_vec.serialize_float32(vec)))
+            done = end
+            self._store.execute(
+                "INSERT OR REPLACE INTO idx_meta(key, value) VALUES(?, ?)",
+                ("src_progress:" + ref,
+                 json.dumps({"done": done, "total": total, "job": jid})))
+            self._store.execute(
+                "UPDATE ingest_jobs SET chunks_done = ?, chunks_total = ?,"
+                " updated_at = ? WHERE id = ?", (done, total, _utcnow_iso(), jid))
+            self._store.commit()
+
+    def _job_finalize(self, jid, ref, text, total):
+        """Completion: the dedupe hash lands, the checkpoint goes, the row
+        turns 'done' and drops its text blob (MB-scale rows must not bloat
+        the store forever; path/counters stay as the honest audit)."""
+        with self._lock:
+            self._store.execute(
+                "DELETE FROM facts_vec2 WHERE rowid NOT IN (SELECT id FROM vecchunks)")
+            self._store.execute(
+                "INSERT OR REPLACE INTO idx_meta(key, value) VALUES(?, ?)",
+                ("src_hash:" + ref, _sha256(text)))
+            self._store.execute(
+                "DELETE FROM idx_meta WHERE key = ?", ("src_progress:" + ref,))
+            self._store.execute(
+                "UPDATE ingest_jobs SET state = 'done', text = NULL, chunks_done = ?,"
+                " chunks_total = ?, error = NULL, updated_at = ? WHERE id = ?",
+                (total, total, _utcnow_iso(), jid))
+            self._store.commit()
+        self._job_attempts.pop(jid, None)
+        _LOG.info("vec async: job %d done (%r, %d chunks)", jid, ref, total)
+
+    def _job_finish_empty(self, jid, ref):
+        """Nothing ingestable at process time (extraction emptied, file gone
+        empty): terminal 'done', honestly annotated — no retry can help."""
+        with self._lock:
+            self._store.execute(
+                "UPDATE ingest_jobs SET state = 'done', text = NULL,"
+                " chunks_done = 0, chunks_total = 0,"
+                " error = 'source empty at process time (nothing ingested)',"
+                " updated_at = ? WHERE id = ?", (_utcnow_iso(), jid))
+            self._store.commit()
+
+    def _attempt_fail(self, job, message):
+        """C5: 3 attempts, then terminal failed. An in-progress attempt goes
+        back to 'queued' with the error recorded (visible truth); the
+        checkpoint survives — the resume continues at the committed boundary."""
+        jid = job["id"]
+        n = self._job_attempts.get(jid, 0) + 1
+        self._job_attempts[jid] = n
+        try:
+            if n >= _MAX_ATTEMPTS:
+                state = "failed"
+                error = "failed after %d attempts: %s" % (n, message)
+            else:
+                state = "queued"
+                error = "attempt %d/%d failed: %s" % (n, _MAX_ATTEMPTS, message)
+            with self._lock:
+                self._store.execute(
+                    "UPDATE ingest_jobs SET state = ?, error = ?, updated_at = ?"
+                    " WHERE id = ?", (state, error[:400], _utcnow_iso(), jid))
+                self._store.commit()
+            if state == "queued" and self._retry_delay > 0 \
+                    and not self._worker_stop.is_set():
+                time.sleep(min(self._retry_delay * n, 10.0))
+        except sqlite3.Error:
+            _LOG.warning("vec async: attempt bookkeeping failed for job %s", jid)
+
+    # ── T-053 C6: minimal queue visibility for the memrack_status surface ──
+    def queue_counts(self):
+        """Nonzero job counts by state ({queued|running|failed: n}); {} on an
+        empty queue or an unavailable store — the status omits the field
+        entirely then (no token bloat on the card)."""
+        if self._store is None:
+            return {}
+        try:
+            with self._lock:
+                rows = self._store.execute(
+                    "SELECT state, COUNT(*) FROM ingest_jobs"
+                    " WHERE state IN ('queued','running','failed')"
+                    " GROUP BY state").fetchall()
+        except sqlite3.DatabaseError:
+            return {}
+        return {state: int(n) for state, n in rows if int(n)}
 
     # ── ingest path containment (Security-Review #154152) ──
     # A prompt-injected tool call must not ingest secrets ($HERMES_HOME/.env,
@@ -717,7 +1100,9 @@ class VecBackend:
         return ""
 
     def shutdown(self):
-        pass
+        # T-053: stop the async ingest worker; queued/running rows survive in
+        # ingest_jobs — the next initialize recovers them (C5).
+        self._worker_stop.set()
 
     @property
     def db_path(self):
