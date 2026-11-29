@@ -53,12 +53,16 @@ def _fake_vec(tmp_path, monkeypatch, dim=4, batch=None, sid="T47"):
     cfg = {"vec_backfill_batch": str(batch)} if batch else {}
     cfg.setdefault("vec_ingest_roots", str(tmp_path))   # containment: tests ingest their tmp files
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))   # the secret wall must not eat the pytest tmpdir (lives under the real home's .hermes/cache)
-    vb.initialize(session_id=sid, hermes_home=str(tmp_path), provider_config=cfg)
+    # R1 law (review r1): wall = BOUND hermes_home (in production: bound == env).
+    # Bind to the env-advertised dir so the pytest tmp docs stay outside the wall.
+    vb.initialize(session_id=sid, hermes_home=str(tmp_path / "hermes-home"), provider_config=cfg)
     return vb
 
 
 def _store(tmp_path):
-    conn = sqlite3.connect(str(tmp_path / "plugin-data" / "memrack" / "vec-index.db"))
+    # R1 law: the store lives under the BOUND hermes-home (tmp/hermes-home),
+    # not directly under tmp_path — matches vb.initialize(hermes_home=...).
+    conn = sqlite3.connect(str(tmp_path / "hermes-home" / "plugin-data" / "memrack" / "vec-index.db"))
     try:
         conn.enable_load_extension(True)
         import sqlite_vec as _sv
@@ -88,7 +92,7 @@ def test_legacy_embeddings_migrate_to_first_class_chunks(tmp_path, monkeypatch):
     """One-time migration: legacy facts_vec2 harvest rows (rowid = ledger fact
     id) become chunks with source_ref ledger:facts:<id>, searchable as doc."""
     import sqlite_vec
-    base = tmp_path / "plugin-data" / "memrack"
+    base = tmp_path / "hermes-home" / "plugin-data" / "memrack"  # R1 law: backend-Store lebt unter dem gebundenen hermes-home
     base.mkdir(parents=True, exist_ok=True)
     led = sqlite3.connect(str(base / "memrack.db"))
     try:
