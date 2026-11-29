@@ -26,7 +26,7 @@ from pathlib import Path
 _LOG = logging.getLogger("memrack")
 
 PLUGIN_NAME = "memrack"
-__version__ = "0.11.1"
+__version__ = "0.12.0"
 
 # The initialize side-effect block's cross-process exclusivity: one flock on
 # plugin-data/memrack/init.lock with a generous busy budget, polled in small
