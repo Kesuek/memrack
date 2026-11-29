@@ -52,6 +52,41 @@ _PDF_HINT = ("pdf ingest needs the optional dep pypdf — install it with "
              "'pip install pypdf' (declared in plugin.yaml pip_dependencies)")
 
 
+def _sidecar_context(path, source_ref, max_chars=280):
+    """Chunk-level context prefix (T-051, 2026-11-29): every chunk gets a tiny
+    identity line so chunk-level semantic recall does not depend on the chunk
+    carrying the institution/identifier itself (proven gap on redacted court
+    documents and Az-only queries). Source of truth: a sibling
+    `<stem>-kontext.md` sidecar — first `#` heading (else frontmatter title)
+    plus the first key line (**Verfahren.**/**Dokument.**/**Parteien.**).
+    Returns "" when no sidecar exists or anything fails — fail-soft, an
+    ingest must never break on sidecar metadata (no LLM calls)."""
+    try:
+        p = Path(str(path)).expanduser().resolve()
+        sidecar = p.parent / (p.stem + "-kontext.md")
+        if not sidecar.is_file():
+            return ""
+        raw = sidecar.read_text(encoding="utf-8", errors="replace")[:8000]
+    except Exception:
+        return ""
+    title, heading, key = "", "", ""
+    m = re.search(r"^title:\s*(.+)$", raw, re.M)
+    if m:
+        title = m.group(1).strip().strip("\"'")[:120]
+    m = re.search(r"^#\s+(.+)$", raw, re.M)
+    if m:
+        heading = m.group(1).strip()[:140]
+    base = heading or title
+    for pat in ("**Verfahren.**", "**Dokument.**", "**Parteien.**",
+                "**Auftrag und These.**"):
+        idx = raw.find(pat)
+        if idx >= 0:
+            key = raw[idx + len(pat):].split("\n", 1)[0].strip()[:120]
+            break
+    out = (" — ".join([x for x in (base, key) if x])).strip()
+    return out[:max_chars]
+
+
 def _utcnow_iso():
     """UTC-Z with microseconds — the cross-store chronology law."""
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "%06dZ" % (time.time() % 1 * 1e6)
@@ -472,6 +507,13 @@ class VecBackend:
                             chunk_overlap=chunk_overlap or 0)
         if not chunks:
             return {"status": "empty", "source_ref": source_ref, "chunks": 0}
+        if path is not None:
+            header = _sidecar_context(path, source_ref)
+            if header:
+                # T-051: the header rides on EVERY chunk (chunk-level context
+                # prefix); slightly exceeds chunk_chars — acceptable against
+                # the embedder's 8k-token window.
+                chunks = ["[%s] %s" % (header, c) for c in chunks]
         vecs = []
         for start in range(0, len(chunks), self._batch):
             window = chunks[start:start + self._batch]
