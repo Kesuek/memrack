@@ -81,7 +81,10 @@ def _backend(tmp_path, monkeypatch, cfg=None, batch=32, embed=None, sid="T53"):
     conf = {"vec_backfill_batch": str(batch), "vec_ingest_roots": str(tmp_path)}
     conf.update(cfg or {})
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
-    vb.initialize(session_id=sid, hermes_home=str(tmp_path), provider_config=conf)
+    # R1 law (review r1): the worker reads the BOUND hermes_home — bind the
+    # store to the SAME dir the env var advertises, so the sandbox doc
+    # (tmp_path/quelle.md) stays OUTSIDE the secret wall as in production.
+    vb.initialize(session_id=sid, hermes_home=str(tmp_path / "hermes-home"), provider_config=conf)
     vb._retry_delay = 0.0     # tests never wait out the retry backoff
     return vb, emb, VEC
 

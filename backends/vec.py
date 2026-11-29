@@ -202,7 +202,9 @@ class VecBackend:
         self._store: sqlite3.Connection | None = None
         self._store_path: Path | None = None
         self._lock = threading.Lock()
+        self._worker_start_lock = threading.Lock()   # R2 (review r1): worker-Start ist TOCTOU-geschützt
         self._provider_config: dict = {}
+        self._hermes_home: Path | None = None   # R1 (review r1): C3 — der Worker liest den Home NUR hier, nie os.environ
         self._model = _EMBED_MODEL
         self._host = _OLLAMA_HOST
         self._vec_ok = False
@@ -222,6 +224,7 @@ class VecBackend:
     # ── lifecycle ──
     def initialize(self, session_id="", hermes_home=None, provider_config=None, **kwargs):
         self._provider_config = dict(provider_config or {})
+        self._hermes_home = Path(hermes_home).resolve() if hermes_home else None
         self._model = self._provider_config.get("embedding_model") or self._model
         self._host = self._provider_config.get("ollama_host") or self._host
         try:
@@ -649,11 +652,14 @@ class VecBackend:
         embedder-gap park)."""
         if self._worker_stop.is_set():
             return
-        if self._worker is not None and self._worker.is_alive():
-            return
-        self._worker = threading.Thread(target=self._worker_loop,
-                                        name="memrack-vec-ingest", daemon=True)
-        self._worker.start()
+        # R2 (review r1): TOCTOU guard — two concurrent add_source calls must
+        # not both see is_alive()==False and start two workers.
+        with self._worker_start_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(target=self._worker_loop,
+                                            name="memrack-vec-ingest", daemon=True)
+            self._worker.start()
 
     def _worker_loop(self):
         while not self._worker_stop.is_set():
@@ -711,9 +717,15 @@ class VecBackend:
                 " WHERE state = 'queued' ORDER BY id LIMIT 1").fetchone()
             if row is None:
                 return None
-            self._store.execute(
+            cur = self._store.execute(
                 "UPDATE ingest_jobs SET state = 'running', updated_at = ?"
-                " WHERE id = ?", (_utcnow_iso(), row[0]))
+                " WHERE id = ? AND state = 'queued'", (_utcnow_iso(), row[0]))
+            # R3 (review r1): re-check the state INSIDE the UPDATE — a second
+            # process could claim between SELECT and UPDATE; rowcount 0 ⇒ lose
+            # the round honestly instead of double-processing.
+            if cur.rowcount != 1:
+                self._store.commit()
+                return None
             self._store.commit()
             return {"id": row[0], "source_ref": row[1], "path": row[2],
                     "text": row[3], "chunk_chars": row[4],
@@ -734,6 +746,19 @@ class VecBackend:
         assert self._store is not None
         now = _utcnow_iso()
         with self._lock:
+            prior = self._store.execute(
+                "SELECT id, state FROM ingest_jobs WHERE source_ref = ?",
+                (source_ref,)).fetchone()
+            if prior and prior[1] == "running":
+                # R4 (review r1): a live worker holds this row — INSERT OR
+                # REPLACE would orphan its later UPDATEs silently. The caller
+                # gets "running" and retries after completion; a later re-add
+                # cleans the old chunks at its batch-0 as usual.
+                queue_len = self._store.execute(
+                    "SELECT COUNT(*) FROM ingest_jobs WHERE state = 'queued'"
+                ).fetchone()[0]
+                return {"status": "running", "source_ref": source_ref,
+                        "job_id": prior[0], "queue_len": queue_len}
             self._store.execute(
                 "INSERT OR REPLACE INTO ingest_jobs(source_ref, path, text,"
                 " chunk_chars, chunk_overlap, state, chunks_done, chunks_total,"
@@ -792,7 +817,8 @@ class VecBackend:
                 if len(got) != len(window):
                     raise RuntimeError("embedding count mismatch: %d != %d"
                                        % (len(got), len(window)))
-                self._job_commit_batch(jid, ref, chunks, got, start, total)
+                self._job_commit_batch(jid, ref, chunks, got, start, total,
+                                       sqlite_vec)
         except Exception as exc:
             self._attempt_fail(job, "%s: %s" % (type(exc).__name__, exc))
             return
@@ -822,12 +848,11 @@ class VecBackend:
             return 0
         return done
 
-    def _job_commit_batch(self, jid, ref, chunks, vecs, start, total):
+    def _job_commit_batch(self, jid, ref, chunks, vecs, start, total, sqlite_vec):
         """Upsert THIS batch + advance row and checkpoint in ONE committed
         transaction (C2: already-embedded batches are never re-embedded —
         the checkpoint's done IS a committed batch boundary by construction)."""
         assert self._store is not None
-        import sqlite_vec
         end = start + len(vecs)
         ts = _utcnow_iso()
         with self._lock:
@@ -957,10 +982,13 @@ class VecBackend:
 
     def _check_ingest_path(self, path):
         p = Path(str(path)).expanduser().resolve()
-        hermes_home = Path(
+        # R1 (review r1): the initialize()-bound home is the ONLY source in the
+        # worker path (C3/HX002/HX012); the env fallback survives solely for a
+        # non-initialized sync-path edge, never reached by the worker.
+        home = self._hermes_home or Path(
             os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).resolve()
         ssh_dir = (Path.home() / ".ssh").resolve()
-        if p == hermes_home or hermes_home in p.parents:
+        if p == home or home in p.parents:
             raise PermissionError(
                 "vec ingest path refused: inside HERMES_HOME — %s" % p)
         if p == ssh_dir or ssh_dir in p.parents:
