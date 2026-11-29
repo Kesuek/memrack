@@ -207,7 +207,9 @@ class VecBackend:
         self._host = _OLLAMA_HOST
         self._vec_ok = False
         self._vec_gap = "not initialized"
-        self._batch = 32
+        self._batch = 8   # embed batch: CPU-SSE4.2-Backend reality (2026-11-29):
+        # batch32 → ~7 min/request und jeder Timeout frisst den Ingest; 8 bleibt
+        # unter allen Client-Timeouts (Live-Befund Session 28./29.11.)
         self._ledger_path: Path | None = None
         # T-053 (async ingest queue): flag default OFF (C1) — no worker, no
         # queue entry, byte-identical ingest while off.
@@ -223,9 +225,9 @@ class VecBackend:
         self._model = self._provider_config.get("embedding_model") or self._model
         self._host = self._provider_config.get("ollama_host") or self._host
         try:
-            self._batch = max(1, int(self._provider_config.get("vec_backfill_batch") or 32))
+            self._batch = max(1, int(self._provider_config.get("vec_backfill_batch") or 8))
         except (TypeError, ValueError):
-            self._batch = 32
+            self._batch = 8
         # T-053 C1: the async ingest flag — default OFF, no env var, no new
         # config surface beyond this key.
         self._async_enabled = _cfg_truthy(self._provider_config.get("vec_ingest_async"))
