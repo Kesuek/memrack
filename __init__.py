@@ -2455,6 +2455,18 @@ class _MemrackBase:
                 out["session_buffer"]["enabled"] = True
         else:
             out["session_buffer"] = {"enabled": False}
+        # T-053: the vec async ingest queue's minimal visibility (C6) —
+        # nonzero counts only; the field stays absent on an empty queue
+        # (no token bloat on the card, zero flag-off behavior change).
+        vec_engine = self._rack.get("vec")
+        queue_counts = getattr(vec_engine, "queue_counts", None)
+        if callable(queue_counts):
+            try:
+                counts = queue_counts()
+            except Exception:
+                counts = {}
+            if counts:
+                out["vec_queue"] = counts
         # The uninstall-grace surface (honest, never a silent absence):
         # docked-but-inactive cards whose provider install left the house —
         # with the flag, the kept-until note and the RETENTION countdown —
@@ -2498,7 +2510,9 @@ _TOOL_DESCRIPTIONS = {
     "memrack_vec_add": "Ingest ONE document into the vec store's OWN corpus (the autonomous "
                        "document store): text or a file path (.md/.txt/.pdf), mechanically chunked, "
                        "batched embedded, searchable in mode vec; re-ingest of a source_ref replaces "
-                       "it. The corpus holds ONLY what was ingested here — not the fact ledger.",
+                       "it. The corpus holds ONLY what was ingested here — not the fact ledger. "
+                       "With vec_ingest_async on, sources over 64 chunks queue instead (answer: "
+                       "status queued; a background worker embeds with checkpoints)",
     "memrack_dock": "The catalog-provider docking machine: list installed, inactive catalog memory "
                     "providers that could dock into the rack, show existing dock cards (with the "
                     "mirrored effective tool names), run the isolated probe (action=probe writes "

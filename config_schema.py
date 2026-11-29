@@ -243,6 +243,15 @@ _STATIC_FIELDS = (
                     "HERMES_HOME, ~/.ssh and .env files always refuse",
     ),
     ProviderField(
+        key="vec_ingest_async", label="Async vec ingest", kind=KIND_BOOL,
+        default="false", group="vec",
+        description="Queue large vec ingests instead of racing the call "
+                    "timeout: sources over 64 chunks enter ingest_jobs and a "
+                    "background worker embeds batch-wise with checkpoints + "
+                    "resume (3 attempts); smaller sources stay synchronous. "
+                    "Default off = today's synchronous ingest",
+    ),
+    ProviderField(
         key="embedding_endpoint", label="Embedding endpoint style", kind=KIND_TEXT,
         default="ollama", group="vec",
         description="ollama (default, local /api/embed) or openai — any "
