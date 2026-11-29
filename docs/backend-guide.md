@@ -415,6 +415,17 @@ no embedding calls, no cold start. The built-in `vec` backend (opt-in over the
   the embed batch); re-ingest of a source_ref REPLACES (idempotent refresh);
   content-hash dedupe skips an unchanged source. No LLM calls — the
   embeddings are the only model contact.
+- async ingest (T-053, opt-in `vec_ingest_async`, default OFF): sources over
+  64 chunks (`chunks_est`) enter the `ingest_jobs` queue in the vec store and
+  answer `{"status": "queued", "job_id", "chunks_est", "queue_len"}` at once
+  instead of racing the call timeout; smaller sources stay synchronous (also
+  flag on). A lazy daemon worker per backend instance embeds batch-wise and
+  commits each batch together with the checkpoint (`src_progress:<ref>` =
+  {done, total, job}) — a death mid-source loses at most the open batch, a
+  resume re-embeds from the committed boundary; failed attempts retry (3,
+  then terminal `failed` with the error recorded), abandoned `running` rows
+  (dead worker) requeue at initialize. The job's text is the enqueue-time
+  snapshot; `hermes memrack status` shows nonzero queue counts as `vec_queue`.
 - ingest path CONTAINMENT: file paths resolve (symlinks included) and must sit
   under a configured ingest root — `vec_ingest_roots` (comma-separated; the
   fallback is the home dir plus wiki_root when configured). The SECRET WALLS
