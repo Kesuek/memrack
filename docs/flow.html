@@ -130,6 +130,7 @@
         <button data-s="2">Automatic Recall</button>
         <button data-s="3">Context Selection</button>
         <button data-s="4">Memory Maintenance</button>
+        <button data-s="5">MCP Tools</button>
       </div>
     </div>
     <div class="actions">
@@ -152,8 +153,10 @@
           <h3>Memory Adapters</h3>
           <div class="node proto adapter" id="hermesProv"><span class="lay">L5</span><div class="nm">hermes · MemoryProvider</div><div class="ds">LTM facade + observation: tools, prefetch, sync_turn</div></div>
           <div class="node planned adapter" id="openclawMem"><span class="lay">L5</span><div class="nm">openclaw · memory capability</div><div class="ds">later reference client (spike)</div></div>
+          <div class="node planned adapter" id="mcpClient"><span class="lay">L5</span><div class="nm">MCP client · Codex/Claude</div><div class="ds">tools/list → tools/call over MCP, no plugin needed</div></div>
           <h3 style="margin-top:6px">Runtime · Interfaces</h3>
           <div class="node planned" id="client"><span class="lay">L3</span><div class="nm">MemoryClient</div><div class="ds">Local (embedded) / Daemon (HTTP) · degraded</div></div>
+          <div class="node planned" id="tools"><span class="lay">L4</span><div class="nm">tools · registry</div><div class="ds">agent-neutral ToolSpecs (name, schema, handler): Hermes schemas · MCP tools/list|call · REST</div></div>
           <div class="node planned" id="daemonApi"><span class="lay">L4</span><div class="nm">daemon · REST / MCP</div><div class="ds">canonical HTTP API + MCP adapter</div></div>
         </div>
 
@@ -247,7 +250,8 @@
     "Embedded vs Daemon — LocalMemoryClient in-process vs DaemonMemoryClient over REST; daemon down → degraded, no second local store",
     "Automatic Recall — memory adapter observes → WM flow calls LTM → fast fts/pointers first, vec async → published to the pinboard as results arrive",
     "Context Selection — right context adapter calls select_context() → pinboard snapshot → hysteresis + token budget → tail block",
-    "Memory Maintenance — turn complete → decay tick (always) → refresh via fresh hits → eviction → ingestion into LTM → telemetry"
+    "Memory Maintenance — turn complete → decay tick (always) → refresh via fresh hits → eviction → ingestion into LTM → telemetry",
+    "MCP Tools (third-party agent) — Codex/Claude has no memrack plugin: MCP tools/list shows the same tools, tools/call hits the tool registry → LTM search flow → RRF → answer"
   ];
 
   const STEPS = {
@@ -264,6 +268,7 @@
     ],
     1: [
       { node: "hermesProv", module: "hermes · MemoryProvider", text: "Adapter resolves the runtime mode from config: embedded (no daemon) or daemon (URL + scope)." },
+      { node: "tools", module: "tools · registry", text: "Both modes expose the same ToolSpecs from the agent-neutral registry — the Hermes adapter only formats them as function-calling schemas." },
       { node: "client", module: "MemoryClient", text: "embedded: LocalMemoryClient runs memrack_core in-process — the plugin works solo, zero config." },
       { node: "flowSearch", module: "explicit_search", text: "Same flow either way — one service layer, two transports." },
       { node: "backends", module: "backends", text: "Stores in the profile scope directory (embedded) or daemon scope root (daemon)." },
@@ -300,6 +305,17 @@
       { node: "flowIngest", module: "ingest flow (LTM)", text: "New content handed down to the LTM band: ingest flow → ingest_jobs queue." },
       { node: "ingest", module: "ingest", text: "Async worker indexes with per-batch checkpoints, resume 3x; vec stays opt-in, no automatic vec → ledger harvest." },
       { node: "telemetry", module: "telemetry + dashboard", text: "Telemetry updated: recall/selected tokens, cache hit ratio, evicted pins, recall latency, live pinboard view." }
+    ],
+    5: [
+      { node: "mcpClient", module: "MCP client · Codex/Claude", text: "A third-party agent connects to the memrack MCP endpoint — no Hermes plugin, no Python adapter. Only the scope/token is configured." },
+      { node: "tools", module: "tools · registry", text: "MCP tools/list returns the SAME ToolSpecs the Hermes adapter exports (memrack_search/write/status/…): one definition, every front-end." },
+      { node: "daemonApi", module: "daemon · REST / MCP", text: "MCP tools/call is a thin translation onto the service layer (POST /v1/search) — the daemon stays the single writer." },
+      { node: "flowSearch", module: "explicit_search", text: "The same explicit search flow runs: capability routing from the cards, no special MCP path." },
+      { node: "executor", module: "executor", text: "Parallel fan-out over the rack (budget 2s, partial results on error)." },
+      { node: "backends", module: "backends", text: "base-db fts/pointers + vec (async tier for other agents)." },
+      { node: "rrf", module: "rrf", text: "RRF 60 merge, collapse, deterministic order, cut to limit." },
+      { node: "tools", module: "tools · registry", text: "Answer mapped to the MCP content/tool-result shape. Working memory stays off for pure MCP clients (search only) — by design." },
+      { node: "mcpClient", module: "MCP client · Codex/Claude", text: "Third-party agent receives the same JSON shape as Hermes — same knowledge, another client." }
     ]
   };
 
@@ -310,6 +326,8 @@
     "daemonApi": ["daemon · REST / MCP", "interface · L4 · planned", "REST is the canonical external API over the core service layer (OpenAPI); MCP is a thin adapter exposing the same search/write/status surface to other agents (e.g. Codex read-only search). Loopback listener + token file 0600; remote access explicit opt-in. Job worker, health, graceful shutdown, API versioning.", "Docking: /v1/search, /v1/write, /v1/status, /v1/jobs; ScopeKey required on every call."],
     "hermesCtx": ["hermes · ContextEngine", "context adapter · L5 · planned", "The context-adapter side. Context engine plugin (form A): name 'memrack', activated by context.engine: memrack. compress()/should_compress() delegate to the built-in ContextCompressor (lazy built in update_model); select_context() = WM selection, request-only, fails open; on_turn_complete() = observe/ingest; clone_for_agent() returns a cheap clone (no DB connections in the engine).", "Docking: ctx.register_context_engine(engine); context.engine config."],
     "openclawCtx": ["openclaw · context engine", "context adapter · L5 · planned", "Later second reference client on the context-adapter side. Assumed mapping (to verify, T-064): registerContextEngine, assemble ↔ select_context, afterTurn ↔ on_turn_complete, compact ↔ compress, delegateCompactionToRuntime.", "Docking: spike only."],
+    "tools": ["tools · registry", "interface · L4 · planned", "Agent-neutral tool definitions: ToolSpec(name, description, params_schema, handler). The handlers call the service layer (search flow, write, status, ingest). Front-ends are thin exporters: the Hermes adapter builds function-calling schemas, the MCP server serves tools/list + tools/call, REST exposes /v1/tools. Today all 8 tool schemas/descriptions/handlers live in the Hermes plugin __init__.py (schemas ~Z.1724, descriptions ~Z.2497, _tool_* Z.1910–2333) — this module is where they move to so an MCP client (Codex/Claude) can use the same tools.", "Docking: memrack_core/tools/registry.py; exporters in adapters/hermes and daemon/mcp.py."],
+    "mcpClient": ["MCP client · Codex/Claude", "memory adapter · L5 · planned", "Any MCP-capable agent is a memory adapter without a plugin: it connects to the memrack MCP endpoint, sees the tools from the registry and calls them. Read-only search by default; writes gated by the token's scope. Working memory does not run for pure MCP clients.", "Docking: MCP endpoint from the daemon (T-061) + tools registry (T-066)."],
     "flowRecall": ["automatic_recall flow", "WM flow · L2 · planned", "Turns an incoming message into tiered background searches: fts/pointers immediately, vec asynchronously (query-embedding cache, warm model). Results publish on the pinboard as they arrive; a generation/session guard discards stale results after session switch.", "Docking: wm.ops.recall(...); never blocks the turn."],
     "flowSelect": ["context_selection flow", "WM flow · L2 · proto", "Pinboard snapshot → dedupe → priority → token budget (hysteresis) → stable tail block for select_context. New knowledge bytes go to the tail; cached prefix untouched; dropped items are reported with reasons.", "Docking: Selector.select(snapshot) → Selection."],
     "flowMaint": ["memory_maintenance flow", "WM flow · L2 · planned", "Turn closed → decay tick (always runs, never skipped) → refresh only via fresh hits → ingestion via MemoryProvider/on_turn_complete → telemetry. Maintenance never touches persisted history.", "Docking: wm.ops.advance_turn(), ingest.enqueue()."],
