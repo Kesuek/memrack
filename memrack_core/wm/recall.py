@@ -1,20 +1,23 @@
 """WM automatic recall — keyword hints and the tiered recall flow.
 
-The model supplies the search terms for the NEXT turn. Two channels are
-supported side by side (the user picks; both may be enabled):
+Three recall channels, all filling the same pinboard:
 
-  * **text hint** — the assistant ends a message with a hashtag line::
+  * **user hashtags** (:func:`parse_user_hashtags`) — the user types
+    ``#Polizeigewerkschaft`` (or ``#"Manuel Ostermann"``) in their message.
+    Parsed over the whole user text, code blocks/numeric/hex ignored; runs
+    reaktive in the CURRENT turn (:func:`reactive_recall`).
+  * **assistant text hint** (:func:`parse_text_hint`) — the assistant ends a
+    message with an explicit line ``RECALL: #ostermann #arztbesuch``
+    (only a line starting with the RECALL: prefix counts; a stray hashtag in
+    prose never does). Next-turn hint.
+  * **assistant tool hint** (:func:`parse_tool_hint`) — the assistant calls
+    ``memrack_recall_terms(keywords=[...])`` (schema: :func:`recall_tool_schema`).
+    Next-turn hint.
 
-        RECALL: #ostermann #arztbesuch
-
-    Parsed from the LAST line that carries a hashtag (strict: bounded count
-    and length, never a scan of the whole message).
-  * **tool hint** — the assistant calls ``memrack_recall_terms(keywords=[...])``
-    (schema: :func:`recall_tool_schema`).
-
-The hint is a NEXT-turn hint: it is read at the end of the turn (sync_turn),
-the recall runs asynchronously, and next turn's selection reads the pinboard.
+A hint is read at the end of the turn (sync_turn) / at turn start for user
+hashtags, the recall runs asynchronously, and selection reads the pinboard.
 A stale generation is discarded (:func:`automatic_recall` takes ``is_current``).
+The recall path never touches heat (search binding defaults to touch=False).
 """
 
 from __future__ import annotations
@@ -34,6 +37,8 @@ HINT_PREFIX = "RECALL:"
 
 _HASHTAG = re.compile(r"#[^\s#]+")
 _SPLIT = re.compile(r"[\s,;]+")
+_FENCE = re.compile(r"```.*?```", re.S)
+_HEX6 = re.compile(r"[0-9a-fA-F]{6}")
 
 #: Static system-prompt addition (stable text — safe for the prompt cache).
 HINT_INSTRUCTION = (
@@ -68,14 +73,71 @@ def clean_keywords(raw: Iterable[Any]) -> tuple[str, ...]:
 
 
 def parse_text_hint(assistant_text: str | None) -> tuple[str, ...]:
-    """Hashtags of the LAST line that carries one (the RECALL line). Empty if none."""
-    for line in reversed(str(assistant_text or "").splitlines()):
-        if "#" not in line:
+    """Hashtags of the LAST line that STARTS WITH ``RECALL:`` — only that
+    explicit prefix counts (a stray hashtag, ticket number or hex colour in
+    prose never becomes a hint)."""
+    text = _FENCE.sub(" ", str(assistant_text or ""))
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if not s.startswith(HINT_PREFIX):
             continue
-        found = clean_keywords(_HASHTAG.findall(line))
+        found = clean_keywords(_HASHTAG.findall(s[len(HINT_PREFIX):]))
         if found:
             return found
     return ()
+
+
+
+def parse_user_hashtags(text: str | None, *, prefix: str = "#",
+                        ignore_code_blocks: bool = True,
+                        ignore_numeric: bool = True,
+                        ignore_hex_colors: bool = True) -> tuple[str, ...]:
+    """User-authored search hints: ``#word`` or ``#"multi word"`` anywhere in
+    the user message (all lines). Fenced code blocks, pure numbers (#123),
+    hex colours (#ff00aa) and markdown headings (# word) are ignored."""
+    raw = str(text or "")
+    if ignore_code_blocks:
+        raw = _FENCE.sub(" ", raw)
+    if not raw or not prefix:
+        return ()
+    out: list[str] = []
+    i, n = 0, len(raw)
+    while i < n:
+        if raw[i] != prefix:
+            i += 1
+            continue
+        j = i + 1
+        if j < n and raw[j] == '"':
+            end = raw.find('"', j + 1)
+            if end == -1:
+                i = j
+                continue
+            word = raw[j + 1:end]
+            i = end + 1
+        else:
+            k = j
+            while k < n and not raw[k].isspace() and raw[k] != prefix:
+                k += 1
+            word = raw[j:k]
+            i = k
+        word = word.strip().strip(".,;:!?()[]{}\"'")
+        if not word:
+            continue
+        if ignore_numeric and word.isdigit():
+            continue
+        if ignore_hex_colors and _HEX6.fullmatch(word):
+            continue
+        out.append(word)
+    return clean_keywords(out)
+
+
+def user_hint(user_text: str | None, *, turn: int = 0, session: str = "",
+              **kwargs: Any) -> RecallHint | None:
+    """The user channel as a RecallHint (None when the message has no hashtags)."""
+    kws = parse_user_hashtags(user_text, **kwargs)
+    if not kws:
+        return None
+    return RecallHint(kws, source="user", turn=turn, session=session)
 
 
 def parse_tool_hint(args: Any) -> tuple[str, ...]:
@@ -208,11 +270,18 @@ class HintStore:
     def _key(scope: ScopeKey) -> tuple[str, str, str]:
         return (scope.profile, scope.client, scope.session)
 
-    def put(self, scope: ScopeKey, hint: RecallHint) -> None:
+    def put(self, scope: ScopeKey, hint: RecallHint) -> bool:
+        """Store a hint. A stale hint (older turn than the stored one) is
+        rejected — ``False`` — so a late arrival never overwrites a newer hint."""
         if not hint.keywords:
-            return
+            return False
+        key = self._key(scope)
         with self._lock:
-            self._hints[self._key(scope)] = hint
+            cur = self._hints.get(key)
+            if cur is not None and hint.turn < cur.turn:
+                return False
+            self._hints[key] = hint
+            return True
 
     def consume(self, scope: ScopeKey) -> RecallHint | None:
         with self._lock:
@@ -246,19 +315,41 @@ class RecallOutcome:
                 "errors": list(self.errors), "skipped": self.skipped}
 
 
+def ltm_search_binding(backends: dict[str, Any], cards: dict[str, dict[str, Any]],
+                       *, touch: bool = False) -> Callable[..., dict[str, Any]]:
+    """Adapter-style search binding over the LTM search flow.
+
+    The recall path NEVER touches heat (``touch=False`` is the default here):
+    automatic recalls must not inflate the facts' hit counters — a self-
+    reinforcing loop nobody asked for.
+    """
+    from ..contracts import SearchRequest
+    from ..ltm.search_flow import explicit_search
+
+    def search(query: str, mode: str, limit: int, *, budget_s: float = 2.0) -> dict[str, Any]:
+        return explicit_search(backends, cards,
+                               SearchRequest(query=query, mode=mode, limit=limit),
+                               budget_s=budget_s, touch=touch)
+    return search
+
+
 def automatic_recall(hint: RecallHint, pinboard: Pinboard, *,
-                     search: Callable[[str, str, int], dict[str, Any]],
+                     search: Callable[..., dict[str, Any]],
                      limit: int = 5,
                      tier: str = "all",
                      fast_modes: tuple[str, ...] = ("fts", "pointers"),
                      slow_modes: tuple[str, ...] = ("vec",),
+                     fast_budget_s: float = 0.2,
+                     slow_budget_s: float = 10.0,
                      is_current: Callable[[], bool] | None = None) -> RecallOutcome:
     """Run the tiered recall for one hint and seed the pinboard.
 
-    ``search(query, mode, limit)`` is the caller's LTM search binding (the
-    adapter wraps ``explicit_search`` with its rack + cards). The flow never
-    touches backends directly. ``tier``: "fast" (fts/pointers), "slow" (vec)
-    or "all". A result arriving when ``is_current()`` is false (session switch,
+    ``search(query, mode, limit, *, budget_s)`` is the caller's LTM search
+    binding (see :func:`ltm_search_binding` — it wraps ``explicit_search`` with
+    the rack + cards and keeps ``touch=False``). The flow never touches
+    backends directly. ``tier``: "fast" (fts/pointers, default budget 0.2 s),
+    "slow" (vec, budget 10 s — the CPU query embed takes ~2.8 s) or "all".
+    A result arriving when ``is_current()`` is false (session switch,
     superseded generation) is discarded, not seeded.
     """
     outcome = RecallOutcome()
@@ -282,8 +373,9 @@ def automatic_recall(hint: RecallHint, pinboard: Pinboard, *,
         if is_current is not None and not is_current():
             outcome.skipped = "stale"
             return outcome
+        budget = slow_budget_s if mode in slow_modes else fast_budget_s
         try:
-            answer = search(query, mode, limit) or {}
+            answer = search(query, mode, limit, budget_s=budget) or {}
         except Exception as exc:  # noqa: BLE001 — one mode never breaks the recall
             outcome.errors.append("%s: %s" % (mode, exc))
             continue
@@ -303,3 +395,25 @@ def automatic_recall(hint: RecallHint, pinboard: Pinboard, *,
         for err in answer.get("engine_errors") or []:
             outcome.errors.append("%s: %s" % (mode, err))
     return outcome
+
+
+def reactive_recall(user_text: str | None, pinboard: Pinboard, *,
+                    search: Callable[..., dict[str, Any]],
+                    limit: int = 5,
+                    tier: str = "all",
+                    fast_modes: tuple[str, ...] = ("fts", "pointers"),
+                    slow_modes: tuple[str, ...] = ("vec",),
+                    fast_budget_s: float = 0.2,
+                    slow_budget_s: float = 10.0,
+                    is_current: Callable[[], bool] | None = None,
+                    turn: int = 0, session: str = "",
+                    **user_hint_kwargs: Any) -> RecallOutcome:
+    """The reactive channel: user hashtags in the CURRENT message trigger an
+    immediate recall on the same pinboard (before the model answers)."""
+    hint = user_hint(user_text, turn=turn, session=session, **user_hint_kwargs)
+    if hint is None:
+        return RecallOutcome(skipped="no user hashtags")
+    return automatic_recall(hint, pinboard, search=search, limit=limit, tier=tier,
+                            fast_modes=fast_modes, slow_modes=slow_modes,
+                            fast_budget_s=fast_budget_s, slow_budget_s=slow_budget_s,
+                            is_current=is_current)

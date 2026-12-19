@@ -23,10 +23,14 @@ from memrack_core.wm.recall import (
     automatic_recall,
     clean_keywords,
     hint_from_turn,
+    ltm_search_binding,
     parse_text_hint,
     parse_tool_hint,
+    parse_user_hashtags,
+    reactive_recall,
     recall_tool_schema,
     render_hint,
+    user_hint,
 )
 from memrack_core.wm.selection import SelectionPolicy, Selector
 
@@ -39,10 +43,14 @@ class _FakeBackend:
         self._modes = tuple(modes)
         self._hits = hits          # {mode: [hit, ...]}
         self.calls: list[tuple[str, str, int]] = []
+        self.touched: list[list[int]] = []
 
     def search(self, query, mode, limit):
         self.calls.append((query, mode, limit))
         return [dict(h) for h in (self._hits.get(mode) or [])][:limit]
+
+    def touch(self, ids):
+        self.touched.append(list(ids))
 
     def card(self):
         return {"modes": list(self._modes)}
@@ -50,11 +58,17 @@ class _FakeBackend:
 
 def _search_binding(backends):
     cards = {name: b.card() for name, b in backends.items()}
+    return ltm_search_binding(backends, cards)
 
-    def search(query, mode, limit):
-        return explicit_search(backends, cards,
-                               SearchRequest(query=query, mode=mode, limit=limit))
-    return search
+
+def _recording_binding(answer_for):
+    """search stub with the portable signature; records (mode, budget_s)."""
+    calls: list[tuple[str, str, float]] = []
+
+    def search(query, mode, limit, *, budget_s=2.0):
+        calls.append((query, mode, budget_s))
+        return answer_for(query, mode, limit)
+    return search, calls
 
 
 HIT_FTS = {"backend": "base-db", "kind": "fact", "id": 33,
@@ -73,9 +87,17 @@ def test_clean_keywords_strips_hashes_punctuation_dedupes_and_caps():
     assert len(clean_keywords(["#k%d" % i for i in range(50)])) == MAX_KEYWORDS
 
 
-def test_parse_text_hint_uses_last_line_with_hashtags():
+def test_parse_text_hint_uses_last_recall_line_only():
     text = "Das hab ich notiert. (#quatsch)\nNa gut.\nRECALL: #Ostermann #arztbesuch #Rente\n"
     assert parse_text_hint(text) == ("Ostermann", "arztbesuch", "Rente")
+
+
+def test_parse_text_hint_ignores_arbitrary_hashtags_and_prose():
+    assert parse_text_hint("Siehe Ticket #123.") == ()
+    assert parse_text_hint("Farbwert #ff00aa") == ()
+    assert parse_text_hint("Code:\n```\nRECALL: #beispiel\n```") == ()
+    assert parse_text_hint("Erst #quatsch dann\nRECALL: #Rente") == ("Rente",)
+    assert parse_text_hint("RECALL: #Rente\nund noch mehr #text") == ("Rente",)
 
 
 def test_parse_text_hint_ignores_text_without_hashtags():
@@ -190,7 +212,7 @@ def test_automatic_recall_without_keywords_is_an_honest_skip():
 
 
 def test_automatic_recall_isolates_a_failing_mode():
-    def search(query, mode, limit):
+    def search(query, mode, limit, *, budget_s=2.0):
         if mode == "vec":
             raise RuntimeError("embed model down")
         return {"results": [HIT_FTS], "cache_scope": {"modes": [mode]}}
@@ -244,3 +266,79 @@ def test_hint_from_turn_text_and_tool_and_both_prefers_tool():
     # a different tool call is ignored
     other = [{"name": "memrack_search", "arguments": {"query": "x"}}]
     assert hint_from_turn("tool", text, other) is None
+
+
+# ── user hashtags channel (reactive) ────────────────────────────────────────
+
+def test_parse_user_hashtags_whole_text_and_quoted_phrases():
+    text = ("Heute gab es wieder eine #Gerichtsverhandlung mit diesem Typen von der "
+            "#Polizeigewerkschaft. Und #\"Manuel Ostermann\" war auch da.\n"
+            "Zeile zwei mit #Rente.")
+    assert parse_user_hashtags(text) == ("Gerichtsverhandlung", "Polizeigewerkschaft",
+                                         "Manuel Ostermann", "Rente")
+
+
+def test_parse_user_hashtags_ignores_code_numeric_hex_and_headings():
+    text = ("Ticket #123 und Farbe #ff00aa\n"
+            "```\n#include <stdio.h>\n#kommentar\n```\n"
+            "# Überschrift\n#echtes_them a#bc")
+    assert parse_user_hashtags(text) == ("echtes_them", "bc")
+
+
+def test_user_hint_none_without_hashtags():
+    assert user_hint("ganz normale Nachricht ohne Marker") is None
+    h = user_hint("#Ostermann bitte, #Rente", turn=3, session="s1")
+    assert h is not None and h.source == "user" and h.keywords == ("Ostermann", "Rente")
+    assert h.turn == 3 and h.session == "s1"
+
+
+def test_reactive_recall_runs_in_the_same_turn_and_seeds_the_pinboard():
+    backends = {"base-db": _FakeBackend("base-db", ("fts", "pointers"), {"fts": [HIT_FTS]})}
+    board = Pinboard()
+    outcome = reactive_recall("Heute war eine #Gerichtsverhandlung",
+                              board, search=_search_binding(backends), tier="fast")
+    assert outcome.published == 1 and outcome.modes == ["fts", "pointers"]
+    assert board.snapshot() and board.snapshot()[0]["score"] == 10
+    assert backends["base-db"].calls[0][0] == "Gerichtsverhandlung"
+
+
+def test_reactive_recall_without_hashtags_is_an_honest_skip():
+    board = Pinboard()
+    outcome = reactive_recall("Nur Text ohne Marker", board, search=_search_binding({}))
+    assert outcome.skipped == "no user hashtags" and outcome.published == 0
+
+
+# ── review fixes: budget, heat, hint ordering ───────────────────────────────
+
+def test_recall_uses_split_budgets_per_tier():
+    def answer(query, mode, limit):
+        return {"results": [], "cache_scope": {"modes": [mode]}}
+    search, calls = _recording_binding(answer)
+    board = Pinboard()
+    automatic_recall(RecallHint(("x",)), board, search=search, tier="fast")
+    assert [b for _q, _m, b in calls] == [0.2, 0.2]
+    calls.clear()
+    automatic_recall(RecallHint(("x",)), board, search=search, tier="slow")
+    assert [b for _q, _m, b in calls] == [10.0]
+
+
+def test_recall_never_touches_heat():
+    backends = {"base-db": _FakeBackend("base-db", ("fts", "pointers"), {"fts": [HIT_FTS]})}
+    board = Pinboard()
+    automatic_recall(RecallHint(("ostermann",)), board,
+                     search=_search_binding(backends), tier="fast")
+    assert backends["base-db"].touched == []
+    # explicit_search with touch=True would have touched — prove the binding is the guard
+    cards = {"base-db": backends["base-db"].card()}
+    explicit_search(backends, cards, SearchRequest(query="ostermann", mode="fts", limit=3),
+                    touch=True)
+    assert backends["base-db"].touched == [[33]]
+
+
+def test_hint_store_rejects_a_stale_older_turn():
+    store = HintStore()
+    scope = ScopeKey(session="s")
+    assert store.put(scope, RecallHint(("neu",), turn=12)) is True
+    assert store.put(scope, RecallHint(("alt",), turn=11)) is False
+    assert store.put(scope, RecallHint(("gleich",), turn=12)) is True
+    assert store.consume(scope).keywords == ("gleich",)
