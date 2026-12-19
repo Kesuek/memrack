@@ -131,6 +131,7 @@
         <button data-s="3">Context Selection</button>
         <button data-s="4">Memory Maintenance</button>
         <button data-s="5">MCP Tools</button>
+        <button data-s="6">Tool Mirror</button>
       </div>
     </div>
     <div class="actions">
@@ -156,7 +157,8 @@
           <div class="node planned adapter" id="mcpClient"><span class="lay">L5</span><div class="nm">MCP client · Codex/Claude</div><div class="ds">tools/list → tools/call over MCP, no plugin needed</div></div>
           <h3 style="margin-top:6px">Runtime · Interfaces</h3>
           <div class="node planned" id="client"><span class="lay">L3</span><div class="nm">MemoryClient</div><div class="ds">Local (embedded) / Daemon (HTTP) · degraded</div></div>
-          <div class="node planned" id="tools"><span class="lay">L4</span><div class="nm">tools · registry</div><div class="ds">agent-neutral ToolSpecs (name, schema, handler): Hermes schemas · MCP tools/list|call · REST</div></div>
+          <div class="node proto" id="tools"><span class="lay">L4</span><div class="nm">tools · registry</div><div class="ds">8 built-in tools + mirrored provider tools: Hermes schemas · MCP tools/list|call · REST</div></div>
+          <div class="node proto kernel" id="namechain"><span class="lay">L4</span><div class="nm">mirror · namechain</div><div class="ds">64-cap names memrack__&lt;provider&gt;__&lt;tool&gt;, fail-closed on collisions</div></div>
           <div class="node planned" id="daemonApi"><span class="lay">L4</span><div class="nm">daemon · REST / MCP</div><div class="ds">canonical HTTP API + MCP adapter</div></div>
         </div>
 
@@ -251,7 +253,8 @@
     "Automatic Recall — memory adapter observes → WM flow calls LTM → fast fts/pointers first, vec async → published to the pinboard as results arrive",
     "Context Selection — right context adapter calls select_context() → pinboard snapshot → hysteresis + token budget → tail block",
     "Memory Maintenance — turn complete → decay tick (always) → refresh via fresh hits → eviction → ingestion into LTM → telemetry",
-    "MCP Tools (third-party agent) — Codex/Claude has no memrack plugin: MCP tools/list shows the same tools, tools/call hits the tool registry → LTM search flow → RRF → answer"
+    "MCP Tools (third-party agent) — Codex/Claude has no memrack plugin: MCP tools/list shows the same tools, tools/call hits the tool registry → LTM search flow → RRF → answer",
+    "Tool Mirror (already in main) — a docked provider's tools are mirrored under the memrack namespace via the 64-cap namechain; calls dispatch back to the provider's original tool"
   ];
 
   const STEPS = {
@@ -316,6 +319,15 @@
       { node: "rrf", module: "rrf", text: "RRF 60 merge, collapse, deterministic order, cut to limit." },
       { node: "tools", module: "tools · registry", text: "Answer mapped to the MCP content/tool-result shape. Working memory stays off for pure MCP clients (search only) — by design." },
       { node: "mcpClient", module: "MCP client · Codex/Claude", text: "Third-party agent receives the same JSON shape as Hermes — same knowledge, another client." }
+    ],
+    6: [
+      { node: "backends", module: "backends · docked proxy", text: "A docked catalog provider sits in the rack as CatalogProxyBackend — with mirror_decision=mirror in its card (per provider, recorded, fail-closed off when undecided)." },
+      { node: "tools", module: "tools · registry", text: "memrack.get_tool_schemas() returns the 8 built-in tools plus the docked providers' mirrored tools (today: __init__.py:1689)." },
+      { node: "namechain", module: "mirror · namechain", text: "deterministic 64-cap chain: memrack__<provider>__<tool> → mr__... → mr__<p>__<t>__<hash4>; the digest comes from provider+tool, never registration order (prompt-cache stable across restarts)." },
+      { node: "namechain", module: "mirror · namechain", text: "ensure_unique() is fail-closed: two registrations sharing one effective name abort with MirrorNameError — no silent dedupe, no winner pick." },
+      { node: "hermesProv", module: "hermes · MemoryProvider", text: "Host registers the mirrored schemas (original provider tool names never reach the host) and later calls e.g. memrack__limbic__remember." },
+      { node: "tools", module: "tools · registry", text: "handle_tool_call() tries mirrored dispatch first (_mirrored_index / _mirrored_dispatch, __init__.py:1847–1891), unknown names fail closed." },
+      { node: "backends", module: "backends · docked proxy", text: "proxy.handle_mirrored_call(effective_name, args) maps back to the provider's ORIGINAL tool name and calls provider.handle_tool_call — the provider never sees the memrack namespace." }
     ]
   };
 
@@ -326,7 +338,8 @@
     "daemonApi": ["daemon · REST / MCP", "interface · L4 · planned", "REST is the canonical external API over the core service layer (OpenAPI); MCP is a thin adapter exposing the same search/write/status surface to other agents (e.g. Codex read-only search). Loopback listener + token file 0600; remote access explicit opt-in. Job worker, health, graceful shutdown, API versioning.", "Docking: /v1/search, /v1/write, /v1/status, /v1/jobs; ScopeKey required on every call."],
     "hermesCtx": ["hermes · ContextEngine", "context adapter · L5 · planned", "The context-adapter side. Context engine plugin (form A): name 'memrack', activated by context.engine: memrack. compress()/should_compress() delegate to the built-in ContextCompressor (lazy built in update_model); select_context() = WM selection, request-only, fails open; on_turn_complete() = observe/ingest; clone_for_agent() returns a cheap clone (no DB connections in the engine).", "Docking: ctx.register_context_engine(engine); context.engine config."],
     "openclawCtx": ["openclaw · context engine", "context adapter · L5 · planned", "Later second reference client on the context-adapter side. Assumed mapping (to verify, T-064): registerContextEngine, assemble ↔ select_context, afterTurn ↔ on_turn_complete, compact ↔ compress, delegateCompactionToRuntime.", "Docking: spike only."],
-    "tools": ["tools · registry", "interface · L4 · planned", "Agent-neutral tool definitions: ToolSpec(name, description, params_schema, handler). The handlers call the service layer (search flow, write, status, ingest). Front-ends are thin exporters: the Hermes adapter builds function-calling schemas, the MCP server serves tools/list + tools/call, REST exposes /v1/tools. Today all 8 tool schemas/descriptions/handlers live in the Hermes plugin __init__.py (schemas ~Z.1724, descriptions ~Z.2497, _tool_* Z.1910–2333) — this module is where they move to so an MCP client (Codex/Claude) can use the same tools.", "Docking: memrack_core/tools/registry.py; exporters in adapters/hermes and daemon/mcp.py."],
+    "tools": ["tools · registry", "interface · L4 · proto (exists in main)", "Agent-neutral tool surface. ALREADY IN MAIN: the 8 built-in tools (schemas __init__.py ~1724, descriptions ~2497, _tool_* 1910–2333) and, since the catalog-rack adapter (T-033), mirrored tools from docked providers (get_tool_schemas 1689, _mirrored_index/_mirrored_dispatch 1847–1891). The dev move is extraction, not a rewrite: the schemas/descriptions/handlers move into memrack_core/tools/ as ToolSpec(name, description, params_schema, handler) + mirror map; front-ends become thin exporters: Hermes function-calling schemas, MCP tools/list + tools/call, REST /v1/tools.", "Docking: memrack_core/tools/registry.py; exporters in adapters/hermes and daemon/mcp.py."],
+    "namechain": ["mirror · namechain", "interface · L4 · proto (exists in main)", "memrack/namechain.py: the 64-cap name chain for mirrored tools — memrack__<provider>__<tool>, over the cap mr__<provider>__<tool>, still over mr__<p>__<t>__<hash4> with a sha256 digest of provider+tool (never registration order → alias survives restarts, prompt cache stays stable). ensure_unique() is fail-closed: a colliding mirror set raises MirrorNameError (no silent dedupe, no winner pick). extract_tool_name/with_tool_name handle both ABC schema shapes. Moved unchanged into memrack_core/tools/namechain.py — the MCP exporter must reuse the same chain so names match across clients.", "Docking: used by backends/_catalog_proxy.py (tool_schemas, handle_mirrored_call) and __init__.py mirrored dispatch."],
     "mcpClient": ["MCP client · Codex/Claude", "memory adapter · L5 · planned", "Any MCP-capable agent is a memory adapter without a plugin: it connects to the memrack MCP endpoint, sees the tools from the registry and calls them. Read-only search by default; writes gated by the token's scope. Working memory does not run for pure MCP clients.", "Docking: MCP endpoint from the daemon (T-061) + tools registry (T-066)."],
     "flowRecall": ["automatic_recall flow", "WM flow · L2 · planned", "Turns an incoming message into tiered background searches: fts/pointers immediately, vec asynchronously (query-embedding cache, warm model). Results publish on the pinboard as they arrive; a generation/session guard discards stale results after session switch.", "Docking: wm.ops.recall(...); never blocks the turn."],
     "flowSelect": ["context_selection flow", "WM flow · L2 · proto", "Pinboard snapshot → dedupe → priority → token budget (hysteresis) → stable tail block for select_context. New knowledge bytes go to the tail; cached prefix untouched; dropped items are reported with reasons.", "Docking: Selector.select(snapshot) → Selection."],
