@@ -49,7 +49,8 @@
   .scenario-line code { font-family:var(--mono); color:var(--text); background:var(--panel); padding:2px 7px; border-radius:5px; border:1px solid var(--line); }
 
   .diagram-wrap { position:relative; min-width:1060px; }
-  .layout { display:grid; grid-template-columns: 0.9fr 0.42fr 2.5fr 0.42fr 0.9fr; gap:10px; align-items:start; position:relative; z-index:2; }
+  .layout { display:grid; grid-template-columns: 0.8fr 3.1fr 0.8fr; gap:12px; align-items:start; position:relative; z-index:2; }
+  .dev-inner { display:grid; grid-template-columns: 0.68fr 2.5fr 0.68fr; gap:8px; align-items:start; }
   .side { display:flex; flex-direction:column; gap:8px; }
   .side h3 { margin:0 0 2px; font:600 10px var(--mono); letter-spacing:.9px; text-transform:uppercase; padding:0 2px; }
   .side.left h3 { color:#8fc6ff; }
@@ -163,31 +164,32 @@
     <div class="diagram-wrap" id="wrap">
       <svg id="edges"></svg>
       <div id="token"></div>
-      <div class="dev-frame">
-        <span class="frame-label">memrack · dev stage</span>
-        <span class="frame-note">everything in this frame is memrack — the inner frame is memory; tools, adapters, daemon, dashboard sit outside it but inside this frame</span>
       <div class="layout">
-        <!-- LEFT: memory adapters -->
+        <!-- LEFT: memory adapters — outside the frames -->
         <div class="side left">
           <h3>Memory Adapters</h3>
           <div class="node proto adapter" id="hermesProv"><span class="lay">L5</span><div class="nm">hermes · MemoryProvider</div><div class="ds">LTM facade + observation: tools, prefetch, sync_turn</div></div>
           <div class="node planned adapter" id="openclawMem"><span class="lay">L5</span><div class="nm">openclaw · memory capability</div><div class="ds">later reference client (spike)</div></div>
           <div class="node planned adapter" id="mcpClient"><span class="lay">L5</span><div class="nm">MCP client · Codex/Claude</div><div class="ds">tools/list → tools/call over MCP, no plugin needed</div></div>
-          <h3 style="margin-top:6px">Runtime · Interfaces</h3>
-          <div class="node planned" id="client"><span class="lay">L3</span><div class="nm">MemoryClient</div><div class="ds">Local (embedded) / Daemon (HTTP) · degraded</div></div>
-          <div class="node proto" id="tools"><span class="lay">L4</span><div class="nm">tools · registry</div><div class="ds">8 built-in tools + mirrored provider tools: Hermes schemas · MCP tools/list|call · REST</div></div>
-          <div class="node proto kernel" id="namechain"><span class="lay">L4</span><div class="nm">mirror · namechain</div><div class="ds">64-cap names memrack__&lt;provider&gt;__&lt;tool&gt;, fail-closed on collisions</div></div>
-          <div class="node planned" id="daemonApi"><span class="lay">L4</span><div class="nm">daemon · REST / MCP</div><div class="ds">canonical HTTP API + MCP adapter</div></div>
         </div>
 
-        <!-- connector lane left -->
-        <div class="linkcol"><div class="linklabel">observe ·<br>search · write<br>↓ into WM/LTM</div></div>
+        <!-- CENTER: the memrack frame (runtime/tools/daemon) with the memory frame inside -->
+        <div class="dev-frame">
+          <span class="frame-label">memrack · dev stage</span>
+          <span class="frame-note">runtime, tools, daemon, dashboard — the inner frame is memory; adapters sit outside</span>
+          <div class="dev-inner">
+            <div class="side devleft">
+              <h3>Runtime · Interfaces</h3>
+              <div class="node planned" id="client"><span class="lay">L3</span><div class="nm">MemoryClient</div><div class="ds">Local (embedded) / Daemon (HTTP) · degraded</div></div>
+              <div class="node proto" id="tools"><span class="lay">L4</span><div class="nm">tools · registry</div><div class="ds">8 built-in tools + mirrored provider tools: Hermes schemas · MCP tools/list|call · REST</div></div>
+              <div class="node proto kernel" id="namechain"><span class="lay">L4</span><div class="nm">mirror · namechain</div><div class="ds">64-cap names memrack__&lt;provider&gt;__&lt;tool&gt;, fail-closed on collisions</div></div>
+              <div class="node planned" id="daemonApi"><span class="lay">L4</span><div class="nm">daemon · REST / MCP</div><div class="ds">canonical HTTP API + MCP adapter</div></div>
+            </div>
 
-        <!-- CENTER: the two memories, stacked inside ONE frame -->
-        <div class="memory-frame">
-          <span class="frame-label">memory · WM + LTM</span>
-          <span class="frame-note">only memory lives here — everything else sits in the outer frame</span>
-          <div class="bands">
+            <div class="memory-frame">
+              <span class="frame-label">memory · WM + LTM</span>
+              <span class="frame-note">only memory lives here</span>
+                        <div class="bands">
           <!-- WORKING MEMORY (top band) -->
           <div class="band wm-band">
             <div class="band-head"><b>WORKING MEMORY</b><span>derived &amp; turn-coupled · optional (switchable off) · never owns truth · reads LTM through its search API only</span></div>
@@ -246,18 +248,20 @@
           </div>
         </div>
 
-        <!-- connector lane right -->
-        <div class="linkcol"><div class="linklabel">← select_context<br>on_turn_complete<br>snapshot · inject</div></div>
 
-        <!-- RIGHT: context adapters -->
+            <div class="side devright">
+              <h3>Observability</h3>
+              <div class="node planned" id="telemetry"><span class="lay">L4</span><div class="nm">telemetry + dashboard</div><div class="ds">hit ratio, selected tokens, evicted pins, live pinboard</div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT: context adapters — outside the frames -->
         <div class="side right">
           <h3>Context Adapters</h3>
           <div class="node planned adapter" id="hermesCtx"><span class="lay">L5</span><div class="nm">hermes · ContextEngine</div><div class="ds">select_context = WM; compress → built-in; on_turn_complete</div></div>
           <div class="node planned adapter" id="openclawCtx"><span class="lay">L5</span><div class="nm">openclaw · context engine</div><div class="ds">later: assemble / afterTurn / compact</div></div>
-          <h3 style="margin-top:6px">Observability</h3>
-          <div class="node planned" id="telemetry"><span class="lay">L4</span><div class="nm">telemetry + dashboard</div><div class="ds">hit ratio, selected tokens, evicted pins, live pinboard</div></div>
         </div>
-      </div>
       </div>
     </div>
   </section>
