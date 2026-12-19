@@ -57,11 +57,19 @@
   .linkcol { display:flex; flex-direction:column; gap:8px; align-items:stretch; padding-top:16px; }
   .linklabel { font:9px var(--mono); color:#5d6b7d; text-align:center; padding:2px 0; line-height:1.5; }
 
+  .dev-frame { position:relative; border:2px solid #55657c; border-radius:18px; padding:24px 12px 14px;
+               background:linear-gradient(180deg, rgba(85,101,124,.05), rgba(13,17,23,0)); }
+  .dev-frame > .frame-label { position:absolute; top:-9px; left:18px; padding:1px 10px; background:var(--bg);
+               border:1px solid #55657c; border-radius:7px; font:700 10px var(--mono); letter-spacing:1px;
+               text-transform:uppercase; color:#d7e2ef; }
+  .dev-frame > .frame-note { position:absolute; top:-8px; right:16px; padding:1px 8px; background:var(--bg);
+               font:9px var(--mono); color:#65738a; }
   .memory-frame { position:relative; border:2px solid #3b4c63; border-radius:16px; padding:22px 12px 12px;
                   background:linear-gradient(180deg, rgba(199,146,234,.035), rgba(77,163,255,.04)); min-width:0; }
   .memory-frame > .frame-label { position:absolute; top:-9px; left:16px; padding:1px 9px; background:var(--bg);
                   border:1px solid #3b4c63; border-radius:7px; font:700 10px var(--mono); letter-spacing:1px;
                   text-transform:uppercase; color:#b8c9dd; }
+  .side h3, .linklabel, .side .node { /* stay inside the dev frame, outside the memory frame */ }
   .memory-frame > .frame-note { position:absolute; top:-8px; right:14px; padding:1px 8px; background:var(--bg);
                   font:9px var(--mono); color:#5d6b7d; }
   .bands { display:flex; flex-direction:column; gap:10px; min-width:0; }
@@ -155,6 +163,9 @@
     <div class="diagram-wrap" id="wrap">
       <svg id="edges"></svg>
       <div id="token"></div>
+      <div class="dev-frame">
+        <span class="frame-label">memrack · dev stage</span>
+        <span class="frame-note">everything in this frame is memrack — the inner frame is memory; tools, adapters, daemon, dashboard sit outside it but inside this frame</span>
       <div class="layout">
         <!-- LEFT: memory adapters -->
         <div class="side left">
@@ -174,8 +185,8 @@
 
         <!-- CENTER: the two memories, stacked inside ONE frame -->
         <div class="memory-frame">
-          <span class="frame-label">memrack · memory</span>
-          <span class="frame-note">everything inside this frame is memory — tools, adapters, daemon, dashboard stay outside</span>
+          <span class="frame-label">memory · WM + LTM</span>
+          <span class="frame-note">only memory lives here — everything else sits in the outer frame</span>
           <div class="bands">
           <!-- WORKING MEMORY (top band) -->
           <div class="band wm-band">
@@ -246,6 +257,7 @@
           <h3 style="margin-top:6px">Observability</h3>
           <div class="node planned" id="telemetry"><span class="lay">L4</span><div class="nm">telemetry + dashboard</div><div class="ds">hit ratio, selected tokens, evicted pins, live pinboard</div></div>
         </div>
+      </div>
       </div>
     </div>
   </section>
