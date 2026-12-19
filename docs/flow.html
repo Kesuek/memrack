@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memrack · dev stage — flows through LTM, WM and the adapters</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2430; --line:#2a3441;
+    --text:#e6edf3; --dim:#98a6b8; --acc:#4da3ff; --acc2:#7ee0b8; --wm:#c792ea;
+    --warn:#d29922; --err:#f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; }
+  body { background:radial-gradient(1200px 600px at 15% -10%, #162131 0%, var(--bg) 55%) fixed;
+         color:var(--text); font:14px/1.45 var(--sans); display:flex; flex-direction:column; }
+  header { padding:14px 18px 10px; border-bottom:1px solid var(--line);
+           background:linear-gradient(180deg, rgba(22,27,34,.95), rgba(13,17,23,.9)); }
+  .title-row { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; letter-spacing:.2px; }
+  h1 span { color:var(--acc); font-family:var(--mono); font-size:13px; }
+  .subtitle { color:var(--dim); font-size:12px; }
+  .legend { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:5px; font-size:11px; color:var(--dim); }
+  .legend .sw { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
+  .legend .sw.proto { background:var(--acc); }
+  .legend .sw.planned { background:#3f5670; }
+  .legend .sw.wm { background:var(--wm); }
+  .controls { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:10px; }
+  .control { display:flex; align-items:center; gap:8px; min-width:0; }
+  .control > label { font-size:11px; text-transform:uppercase; letter-spacing:.8px; color:var(--dim); white-space:nowrap; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:var(--panel); flex-wrap:wrap; max-height:108px; overflow-y:auto; }
+  .seg button { appearance:none; border:0; background:transparent; color:var(--dim); padding:7px 10px;
+                font:12px var(--mono); cursor:pointer; border-right:1px solid var(--line); }
+  .seg button:last-child { border-right:0; }
+  .seg button.on { background:rgba(77,163,255,.16); color:var(--text); }
+  .actions { display:flex; align-items:center; gap:8px; margin-left:auto; }
+  button.primary, button.ghost { font:600 13px var(--sans); border-radius:8px; cursor:pointer; padding:8px 14px; }
+  button.primary { background:var(--acc); color:#04121f; border:1px solid var(--acc); }
+  button.primary:hover { filter:brightness(1.08); }
+  button.ghost { background:var(--panel); color:var(--text); border:1px solid var(--line); }
+  .speed { display:flex; align-items:center; gap:8px; font-size:11px; color:var(--dim); }
+  input[type=range] { width:90px; accent-color:var(--acc); }
+
+  main { flex:1; display:flex; min-height:0; }
+  .stage { flex:1; min-width:0; overflow:auto; padding:16px 18px 22px; position:relative; }
+  .scenario-line { font-size:12px; color:var(--dim); margin-bottom:10px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .scenario-line code { font-family:var(--mono); color:var(--text); background:var(--panel); padding:2px 7px; border-radius:5px; border:1px solid var(--line); }
+  .diagram-wrap { position:relative; min-width:980px; }
+  .diagram { display:grid; grid-template-columns:1.05fr 1fr 1.1fr 1fr 1fr; gap:10px; align-items:start; position:relative; z-index:2; }
+  .col { display:flex; flex-direction:column; gap:8px; min-width:0; }
+  .col h3 { margin:0 0 2px; font:600 10px var(--mono); letter-spacing:.9px; text-transform:uppercase; color:var(--dim); padding:0 2px; }
+  .node { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:6px 7px;
+          transition:border-color .2s, box-shadow .25s, transform .25s, background .25s; min-height:42px; cursor:pointer; }
+  .node .nm { font:600 12px var(--mono); display:flex; align-items:center; gap:5px; word-break:break-word; }
+  .node .ds { font-size:9.5px; color:var(--dim); line-height:1.3; margin-top:2px; }
+  .node .lay { position:absolute; top:5px; right:6px; font:9px var(--mono); color:#5d6b7d; }
+  .node.planned { border-style:dashed; border-color:#3f5670; opacity:.85; }
+  .node.planned .nm::after { content:"planned"; font:8px var(--mono); color:#9fb6cf; border:1px solid #3f5670; border-radius:3px; padding:0 3px; margin-left:2px; }
+  .node.proto .nm::after { content:"proto"; font:8px var(--mono); color:var(--acc); border:1px solid rgba(77,163,255,.4); border-radius:3px; padding:0 3px; margin-left:2px; }
+  .node.wm { border-color:rgba(199,146,234,.4); background:#1d1728; }
+  .node.wm .nm { color:#ead7ff; }
+  .node.kernel { background:#121821; }
+  .node.active { border-color:var(--acc) !important; background:#18273a;
+                 box-shadow:0 0 0 1px var(--acc), 0 0 22px rgba(77,163,255,.35); transform:translateY(-2px); }
+  .node.active.wm { border-color:var(--wm) !important; box-shadow:0 0 0 1px var(--wm), 0 0 22px rgba(199,146,234,.35); background:#241a33; }
+  .node.selected { outline:2px solid var(--acc); outline-offset:2px; }
+  .node.warned { border-color:var(--warn) !important; box-shadow:0 0 0 1px var(--warn), 0 0 22px rgba(226,179,65,.35); background:#33290f; }
+  .node.pulse { animation:pulse .45s ease; }
+  @keyframes pulse { 0%{transform:scale(1)} 40%{transform:scale(1.04)} 100%{transform:scale(1)} }
+
+  svg#edges { position:absolute; inset:0; width:100%; height:100%; z-index:1; pointer-events:none; overflow:visible; }
+  #token { position:absolute; width:14px; height:14px; border-radius:50%; background:var(--acc);
+           box-shadow:0 0 14px rgba(77,163,255,.9); z-index:5; display:none; pointer-events:none; }
+
+  aside { width:390px; min-width:320px; border-left:1px solid var(--line); display:flex; flex-direction:column; background:rgba(13,18,26,.55); }
+  .info-block { padding:12px 14px; border-bottom:1px solid var(--line); overflow:auto; max-height:46%; }
+  .log-block { flex:1; overflow:auto; padding:10px 14px 14px; font:11.5px/1.5 var(--mono); }
+  .info-head { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:5px; font-size:10.5px; letter-spacing:.8px; text-transform:uppercase; color:var(--dim); }
+  .info-name { font-family:var(--mono); font-size:13px; color:var(--acc); margin:0 0 3px; }
+  .info-meta { font-size:11px; color:var(--dim); margin-bottom:6px; font-family:var(--mono); }
+  .info-text { font-size:12.5px; line-height:1.45; }
+  .info-text code { font-family:var(--mono); font-size:11.5px; color:#b7c4d4; }
+  .info-empty { color:var(--dim); font-size:12px; }
+  .log-line { margin-bottom:3px; color:var(--dim); }
+  .log-line b { color:var(--text); font-weight:600; }
+  .log-line.warn { color:var(--warn); }
+  .log-line.err { color:var(--err); }
+  .step-head { font-size:11px; color:var(--dim); margin-bottom:2px; }
+  .step-head b { color:var(--acc); font-family:var(--mono); }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-row">
+    <h1>memrack <span>// dev stage · LTM + WM · prototype branch</span></h1>
+    <span class="subtitle">two module chains — Long-Term Memory (backends, routing, parallel search, RRF, ingestion) and Working Memory (pinboard, recall, selection, budget, KV-cache stability) · Hermes stays the reference client (MemoryProvider + ContextEngine bridge) · REST canonical, MCP adapter · daemon optional</span>
+  </div>
+  <div class="legend">
+    <span><i class="sw proto"></i>prototype on <code>feature/core-prototype</code></span>
+    <span><i class="sw planned"></i>planned (dev stage)</span>
+    <span><i class="sw wm"></i>working memory (derived, turn-coupled, never truth)</span>
+  </div>
+  <div class="controls">
+    <div class="control"><label>Scenario</label>
+      <div class="seg" id="segScenario">
+        <button data-s="0" class="on">Explicit Search</button>
+        <button data-s="1">Automatic Recall</button>
+        <button data-s="2">Context Selection</button>
+        <button data-s="3">Memory Maintenance</button>
+        <button data-s="4">Embedded vs Daemon</button>
+      </div>
+    </div>
+    <div class="actions">
+      <label class="speed">Speed <input id="speed" type="range" min="0.5" max="3" step="0.1" value="1.4"></label>
+      <button class="ghost" id="resetBtn">⟲ Reset</button>
+      <button class="primary" id="runBtn">▶ Start</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="stage">
+    <div class="scenario-line"><span id="scenarioLine"></span><code id="stepCount">Step 0 / 0</code></div>
+    <div class="diagram-wrap" id="wrap">
+      <svg id="edges"></svg>
+      <div id="token"></div>
+      <div class="diagram">
+        <div class="col">
+          <h3>Clients · Adapters (L5/L4)</h3>
+          <div class="node proto" id="hermesProv"><span class="lay">L5</span><div class="nm">hermes · MemoryProvider</div><div class="ds">LTM facade, observation, tools; prefetch/sync_turn hooks</div></div>
+          <div class="node planned" id="hermesCtx"><span class="lay">L5</span><div class="nm">hermes · ContextEngine</div><div class="ds">WM selection; compress delegates to built-in</div></div>
+          <div class="node planned" id="daemonApi"><span class="lay">L4</span><div class="nm">daemon · REST / MCP</div><div class="ds">canonical HTTP API + MCP adapter; loopback token</div></div>
+          <div class="node planned" id="openclaw"><span class="lay">L5</span><div class="nm">openclaw adapter</div><div class="ds">later reference client (spike)</div></div>
+        </div>
+        <div class="col">
+          <h3>Flows (L2)</h3>
+          <div class="node proto" id="flowSearch"><span class="lay">L2</span><div class="nm">explicit_search</div><div class="ds">scope → capability routing → parallel → RRF → touch</div></div>
+          <div class="node planned" id="flowRecall"><span class="lay">L2</span><div class="nm">automatic_recall</div><div class="ds">query prep → async search → publish as results arrive</div></div>
+          <div class="node planned" id="flowSelect"><span class="lay">L2</span><div class="nm">context_selection</div><div class="ds">snapshot → dedupe → priority → budget → tail</div></div>
+          <div class="node planned" id="flowMaint"><span class="lay">L2</span><div class="nm">memory_maintenance</div><div class="ds">turn end → decay → refresh → ingest → telemetry</div></div>
+        </div>
+        <div class="col">
+          <h3>Long-Term Memory (L1)</h3>
+          <div class="node proto" id="cap"><span class="lay">L1</span><div class="nm">rack · capabilities</div><div class="ds">modes from cards (no hardcoded list)</div></div>
+          <div class="node proto" id="executor"><span class="lay">L1</span><div class="nm">executor</div><div class="ds">parallel fan-out, time budget, partial results</div></div>
+          <div class="node proto" id="backends"><span class="lay">L1</span><div class="nm">backends</div><div class="ds">base-db · state-episodic · vec · wiki</div></div>
+          <div class="node proto" id="rrf"><span class="lay">L1</span><div class="nm">rrf</div><div class="ds">RRF 60, collapse per target, deterministic</div></div>
+          <div class="node planned" id="ingest"><span class="lay">L1</span><div class="nm">ingest</div><div class="ds">ingest_jobs queue + worker, checkpoints</div></div>
+        </div>
+        <div class="col">
+          <h3>Working Memory (L1)</h3>
+          <div class="node proto wm" id="pinboard"><span class="lay">WM</span><div class="nm">pinboard</div><div class="ds">generalized SessionBuffer: 10 pts, −1/turn, scope-aware</div></div>
+          <div class="node planned wm" id="wmRecall"><span class="lay">WM</span><div class="nm">wm · recall</div><div class="ds">async search → publish, generation guard</div></div>
+          <div class="node proto wm" id="wmSelect"><span class="lay">WM</span><div class="nm">wm · selection</div><div class="ds">hysteresis (enter 4 / keep 1), token budget</div></div>
+        </div>
+        <div class="col">
+          <h3>Kernel · Runtime (L0/L3)</h3>
+          <div class="node proto kernel" id="contracts"><span class="lay">L0</span><div class="nm">contracts</div><div class="ds">ScopeKey · SearchRequest · hit_key</div></div>
+          <div class="node proto kernel" id="cacheScope"><span class="lay">L1</span><div class="nm">cache_scope</div><div class="ds">query+modes+backends+limit+rack_wide (T-056)</div></div>
+          <div class="node planned" id="client"><span class="lay">L3</span><div class="nm">MemoryClient</div><div class="ds">Local (embedded) / Daemon (HTTP) · degraded</div></div>
+          <div class="node planned" id="dashboard"><span class="lay">L4</span><div class="nm">dashboard + telemetry</div><div class="ds">rack, jobs, cache hit-ratio, pinboard live view</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <aside>
+    <div class="info-block" id="info"><div class="info-empty">Click a module node for details. Pick a scenario and press ▶ Start.</div></div>
+    <div class="log-block" id="log"></div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  const SCENARIOS = [
+    "Explicit Search — hermes MemoryProvider tool call → capability routing → parallel backends → RRF → answer",
+    "Automatic Recall — conversation input → fts/pointers first, vec async → published to the pinboard as results arrive",
+    "Context Selection — select_context() reads a pinboard snapshot → hysteresis + token budget → tail block",
+    "Memory Maintenance — turn complete → decay tick (always) → refresh via fresh hits → eviction → ingestion",
+    "Embedded vs Daemon — LocalMemoryClient in-process vs DaemonMemoryClient over REST; daemon down → degraded, no second local store"
+  ];
+
+  const STEPS = {
+    0: [
+      { node: "hermesProv", module: "hermes · MemoryProvider", text: "Tool call memrack_search(query='Manuel Ostermann', mode='all', limit=3) with ScopeKey(profile, client, session)." },
+      { node: "flowSearch", module: "explicit_search", text: "Flow entry: build SearchRequest, normalize query and limit (1..32)." },
+      { node: "cap", module: "rack · capabilities", text: "Capability routing from the cards: mode='all' = union['fts','pointers','vec']; no hardcoded _SEARCH_MODES." },
+      { node: "executor", module: "executor", text: "3 jobs in parallel (base-db:fts, base-db:pointers, vec:vec), time budget 2s, errors isolated per job." },
+      { node: "backends", module: "backends", text: "base-db fts → fact #33 Ostermann; vec → sidecar chunk #67 (slow: CPU embed ~0.45s stand-in for the live 2.8s)." },
+      { node: "rrf", module: "rrf", text: "RRF 60 merge, collapse per target, deterministic tiebreak (ts desc, score desc, heat desc), cut to limit." },
+      { node: "cacheScope", module: "cache_scope", text: "Scope key recorded: {query, modes, backends, limit:3, rack_wide:true} — only a matching scope may serve from cache (T-056).", note: "seed pinboard" },
+      { node: "pinboard", module: "pinboard", text: "Fresh results land on the pinboard at score 10 (seed only from FRESH backend hits — never from a lookup)." },
+      { node: "hermesProv", module: "hermes · MemoryProvider", text: "Structured answer (unchanged JSON shape) + heat touch per backend; history untouched." }
+    ],
+    1: [
+      { node: "hermesProv", module: "hermes · MemoryProvider", text: "Conversation input observed (observe / sync_turn); MemoryProvider hands the turn to the working memory." },
+      { node: "flowRecall", module: "automatic_recall", text: "Query prep from incoming message; launch tiered recall — never block the turn.", note: "ordered" },
+      { node: "executor", module: "executor", text: "Fast tier: fts + pointers (ms) — runs immediately on the LTM executor." },
+      { node: "backends", module: "backends", text: "base-db fts/pointers return instantly → publish to the pinboard right away." },
+      { node: "pinboard", module: "pinboard", text: "Fast hits published (score 10). A later vec hit refreshes the same pin (hit_key collapse)." },
+      { node: "cap", module: "rack · capabilities", text: "Slow tier: vec query queued (query-embed cache + warm model, T-063); generation guard = session + turn token." },
+      { node: "backends", module: "backends", text: "vec returns asynchronously (live: ~2.8s CPU embed). Stale generation is discarded." },
+      { node: "pinboard", module: "pinboard", text: "Late vec hits publish on arrival — a pin already present is refreshed to 10, a new one enters at 10." },
+      { node: "flowRecall", module: "automatic_recall", text: "Recall done; nothing here touched the persisted conversation." }
+    ],
+    2: [
+      { node: "hermesCtx", module: "hermes · ContextEngine", text: "Host calls select_context(request_messages, conversation_messages, incoming_message, budget_tokens) — request-only." },
+      { node: "flowSelect", module: "context_selection", text: "Flow entry: request a consistent pinboard snapshot for this scope." },
+      { node: "pinboard", module: "pinboard", text: "Snapshot: pins with score, age_turns, refreshes, tokens, coverage, rack_wide." },
+      { node: "wmSelect", module: "wm · selection", text: "Dedupe by key → prior active pins keep their order (cache stability) → newcomers need enter_score 4." },
+      { node: "wmSelect", module: "wm · selection", text: "Token budget pass: active item is never dropped for a newcomer; overflow drops with reason 'budget' (never silent)." },
+      { node: "hermesCtx", module: "hermes · ContextEngine", text: "Tail block returned: [memrack working memory · N items] appended at the request tail — cached prefix untouched.", note: "tail block" },
+      { node: "contracts", module: "contracts", text: "Request replaced for ONE provider call; persisted history is never written; compress() still delegates to the built-in compressor." }
+    ],
+    3: [
+      { node: "hermesProv", module: "hermes · MemoryProvider", text: "Turn complete (on_turn_complete / sync_turn) — observation only, best effort." },
+      { node: "flowMaint", module: "memory_maintenance", text: "Maintenance flow starts: decay ALWAYS runs, refresh and ingestion are conditional." },
+      { node: "pinboard", module: "pinboard", text: "advance_turn(): every pin −1; pins reaching 0 are evicted; none of this writes to LTM." },
+      { node: "pinboard", module: "pinboard", text: "Refresh only through fresh backend results — presence on the board never refreshes, cache hits never burn heat." },
+      { node: "ingest", module: "ingest", text: "New content → ingest_jobs queue (async worker, per-batch checkpoints, resume 3x)." },
+      { node: "backends", module: "backends", text: "Indexed chunks available for the next fresh search (vec opt-in; no automatic vec → ledger harvest)." },
+      { node: "dashboard", module: "dashboard + telemetry", text: "Telemetry updated: recall/selected tokens, cache hit ratio, evicted pins, recall latency (T-062 reads it)." }
+    ],
+    4: [
+      { node: "hermesProv", module: "hermes · MemoryProvider", text: "Adapter resolves the runtime mode from config: embedded (no daemon) or daemon (URL + scope)." },
+      { node: "client", module: "MemoryClient", text: "embedded: LocalMemoryClient runs memrack_core in-process — the plugin works solo, zero config.", note: "embedded" },
+      { node: "flowSearch", module: "explicit_search", text: "Same flow either way — one service layer, two transports." },
+      { node: "backends", module: "backends", text: "Stores in the profile scope directory (embedded) or daemon scope root (daemon)." },
+      { node: "client", module: "MemoryClient", text: "daemon: DaemonMemoryClient → REST on loopback with a 0600 token (openapi documented).", note: "daemon" },
+      { node: "daemonApi", module: "daemon · REST / MCP", text: "POST /v1/search {scope, query, mode, limit}; MCP tools are a thin adapter over the same service layer." },
+      { node: "backends", module: "backends", text: "Daemon owns the stores: single writer, scoped per profile; migration adopts existing profile stores, rollback keeps old paths readable." },
+      { node: "client", module: "MemoryClient", text: "Daemon unreachable while configured → state 'degraded': honest notice, NO silent fallback to a second local store (no split-brain).", warn: true }
+    ]
+  };
+
+  const MODULE_INFO = {
+    hermesProv: ["hermes · MemoryProvider (L5)", "adapter · proto", "LTM facade and observation. Hooks prefetch/queue_prefetch/sync_turn/on_turn_start/on_session_switch/on_session_end/on_pre_compress/on_memory_write map onto the agent-neutral WM ops observe/recall/publish/snapshot/advance_turn/reset. Tools memrack_search/write/status/buffer_read keep their JSON shapes. Rule: no double injection — if the ContextEngine injects memory, prefetch() stays silent.", "Docking: MemoryProvider ABC; calls MemoryClient (local or daemon)."],
+    hermesCtx: ["hermes · ContextEngine (L5)", "adapter · planned", "Context engine plugin (form A): name 'memrack', activated by context.engine: memrack. compress()/should_compress() delegate to the built-in ContextCompressor (lazy built in update_model); select_context() = WM selection, request-only, fails open; on_turn_complete() = observe/ingest; clone_for_agent() returns a cheap clone (no DB connections in the engine).", "Docking: ctx.register_context_engine(engine); context.engine config."],
+    daemonApi: ["daemon · REST / MCP (L4)", "interface · planned", "REST is the canonical external API over the core service layer (OpenAPI); MCP is a thin adapter exposing the same search/write/status surface to other agents (e.g. Codex read-only search). Loopback listener + token file 0600; remote access is explicit opt-in. Job worker, health, graceful shutdown, API versioning.", "Docking: /v1/search, /v1/write, /v1/status, /v1/jobs; ScopeKey required on every call."],
+    openclaw: ["openclaw adapter (L5)", "adapter · planned", "Later reference client. Assumed mapping (to verify, T-064): registerMemoryCapability ↔ MemoryProvider, registerContextEngine ↔ ContextEngine, assemble ↔ select_context, afterTurn ↔ on_turn_complete, compact ↔ compress, delegateCompactionToRuntime.", "Docking: spike only — no implementation in dev stage 1."],
+    flowSearch: ["explicit_search flow (L2)", "flow · proto", "Orchestrates one explicit search: build SearchRequest, capability routing from cards, parallel fan-out via executor, RRF fusion, limit, heat touch, cache_scope. No WM involved — the LTM works without a conversation.", "Docking: explicit_search(backends, cards, SearchRequest) → answer dict."],
+    flowRecall: ["automatic_recall flow (L2)", "flow · planned", "Turns an incoming message into tiered background searches: fts/pointers immediately, vec asynchronously (query-embedding cache, warm model). Results publish on the pinboard as they arrive; a generation/session guard discards stale results after session switch.", "Docking: wm.ops.recall(...); never blocks the turn."],
+    flowSelect: ["context_selection flow (L2)", "flow · planned", "Pinboard snapshot → dedupe → priority → token budget (hysteresis) → stable tail block for select_context. New knowledge bytes go to the tail; cached prefix untouched; dropped items are reported with reasons.", "Docking: Selector.select(snapshot) → Selection."],
+    flowMaint: ["memory_maintenance flow (L2)", "flow · planned", "Turn closed → decay tick (always runs, never skipped) → refresh only via fresh hits → ingestion via MemoryProvider/on_turn_complete → telemetry. Maintenance never touches persisted history.", "Docking: wm.ops.advance_turn(), ingest.enqueue()."],
+    cap: ["rack · capabilities (L1)", "LTM · proto", "Rack membership and capability index derived from the backend cards: mode='all' is the union of carried modes, an unowned mode is an honest error. Replaces the hardcoded _SEARCH_MODES tuple and the backend-name routing of v0.12.0 (T-060).", "Docking: union_modes(cards), explicit_search routing."],
+    executor: ["executor (L1)", "LTM · proto", "Thread-pool fan-out with a time budget: every (backend, mode) pair is a job; results keep submission order; an exception or timeout never breaks the answer — partial results plus engine_errors/timed_out are returned. Replaces the serial loop in _tool_search.", "Docking: fan_out(jobs, budget_s, max_workers) → FanOut."],
+    backends: ["backends (L1)", "LTM · unchanged", "base-db (facts + pointers, FTS, writeable), state-episodic (read-only FTS over state.db), vec (autonomous document corpus, sqlite-vec + local embeddings, opt-in), wiki (currently not loadable). Duck-typed: search(query, mode, limit), optional touch(ids); cards declare modes.", "Docking: backends/ stays as-is; moves under memrack_core/ltm/ during extraction."],
+    rrf: ["rrf (L1)", "LTM · proto", "Fusion law unchanged from v0.12.0: RRF 60, collapse per target (backend + target, content fallback keeps backend identity), sort ts desc then score/heat desc, stable, found_by sorted, cut to limit.", "Docking: rrf_merge(runs, limit)."],
+    ingest: ["ingest (L1)", "LTM · planned", "Generic ingest_jobs queue and worker (from T-053 async vec ingest): per-batch checkpoints, resume up to 3x, queued/running/done states, queue_len visible. Shared by vec ingest and future ingestion flows.", "Docking: ingest.enqueue(source_ref, ...); job states in store."],
+    pinboard: ["pinboard (L1 WM)", "WM · proto", "The working-memory board, generalized from SessionBuffer: every fresh hit enters at 10 and decays 1 per turn; below MIN_SERVE_SCORE (3) it is no longer served; at 0 it is evicted. Refresh ONLY through fresh backend results (no echo chamber); no heat, no fan-out, no store here. Each pin remembers coverage (modes, rack_wide, limit) so a cached answer never claims coverage it lacks (T-056).", "Docking: Pinboard(ScopeKey).seed/lookup/advance_turn/snapshot; equals the 'Pinnwand' in the briefing."],
+    wmRecall: ["wm · recall (L1 WM)", "WM · planned", "Agent-neutral recall operations: query preparation, tiered parallel search with budget, publish on arrival, generation guard. A slow vector search never blocks the conversation.", "Docking: wm.ops.recall / publish; depends on LTM search + executor."],
+    wmSelect: ["wm · selection (L1 WM)", "WM · proto", "Deterministic selection: prior active pins keep their order while on the board (cache stability); entering needs enter_score 4, staying only keep_score 1 (hysteresis); token budget from 4 chars/token estimate; overflow is reported as dropped with reason budget/max_items/low_score.", "Docking: Selector(SelectionPolicy).select(snapshot) → Selection(block, chosen, dropped, tokens)."],
+    contracts: ["contracts (L0)", "kernel · proto", "Pure value objects shared across boundaries: ScopeKey(profile, client, session) — every call carries its scope (MemoryProvider multiplexing contract), SearchRequest, hit_key, query_tokens, jaccard, estimate_tokens, union_modes. JSON shapes of the tool answers are unchanged.", "Docking: memrack_core.contracts; import law: core imports no Hermes."],
+    cacheScope: ["cache_scope (L1)", "kernel · proto", "Cache-aside scope key: normalized query, effective mode set, chosen backend set, limit, rack_wide. Fixes T-056: an fts-seeded pin never answers a rack-wide request and serving slices to the caller's limit. The verified v0.12.0 bug: mode=fts limit=3 then mode=all limit=1 returned 3 cached fts hits without fan-out.", "Docking: explicit_search(..., cache_scope=...); consumed by pinboard.lookup."],
+    client: ["MemoryClient (L3)", "runtime · planned", "One protocol, two transports: LocalMemoryClient (in-process memrack_core — the plugin works solo) and DaemonMemoryClient (REST over loopback). Mode states: embedded (no daemon configured), daemon, degraded (daemon configured but unreachable — honest notice, no silent local second store, no split-brain).", "Docking: mode resolution from config; adapters only ever talk to MemoryClient."],
+    dashboard: ["dashboard + telemetry (L4)", "interface · planned", "Daemon-served single-page UI: rack/cards, module states, flow config, client permissions, job queue, store inspection, health, recall diagnosis, cache telemetry (prompt/cache_read/cache_write tokens, hit ratio, compaction count, recall latency, evicted pins) and a live pinboard view (activated / refreshed / fading / injected / dropped with reason).", "Docking: reads telemetry counters; config writes go to the daemon config (single truth)."]
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const state = { scenario: 0, running: false, paused: false, runId: 0, speed: 1.4 };
+  const els = {
+    wrap: $("wrap"), edges: $("edges"), token: $("token"), run: $("runBtn"),
+    reset: $("resetBtn"), speed: $("speed"), scenarioLine: $("scenarioLine"),
+    stepCount: $("stepCount"), log: $("log"), info: $("info"), seg: $("segScenario")
+  };
+
+  const nodeEl = (id) => document.getElementById(id);
+  function centerOf(el) {
+    const wrap = els.wrap.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return { x: r.left - wrap.left + r.width / 2, y: r.top - wrap.top + r.height / 2 };
+  }
+  function clearMarks() {
+    document.querySelectorAll(".node.active,.node.warned,.node.pulse").forEach(n => n.classList.remove("active", "warned", "pulse"));
+  }
+  function pulse(id) { const el = nodeEl(id); if (el) { el.classList.remove("pulse"); void el.offsetWidth; el.classList.add("pulse"); } }
+
+  function drawTrail(a, b, color) {
+    const p0 = centerOf(a), p1 = centerOf(b);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y, dist = Math.hypot(dx, dy);
+    const cx = (p0.x + p1.x) / 2, cy = Math.min(p0.y, p1.y) - Math.min(90, Math.max(18, dist * 0.18));
+    const ns = "http://www.w3.org/2000/svg";
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", `M ${p0.x} ${p0.y} Q ${cx} ${cy} ${p1.x} ${p1.y}`);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", color);
+    path.setAttribute("stroke-width", "2");
+    path.setAttribute("stroke-dasharray", "6 5");
+    path.setAttribute("opacity", "0");
+    els.edges.appendChild(path);
+    requestAnimationFrame(() => { path.setAttribute("opacity", "0.55"); });
+    setTimeout(() => path.setAttribute("opacity", "0.12"), 900);
+  }
+  function bezier(p0, c, p1, t) {
+    const mt = 1 - t;
+    return { x: mt * mt * p0.x + 2 * mt * t * c.x + t * t * p1.x,
+             y: mt * mt * p0.y + 2 * mt * t * c.y + t * t * p1.y };
+  }
+  const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+  async function sleepPausable(ms, runId) {
+    let left = ms;
+    while (left > 0 && state.runId === runId) {
+      if (state.paused) { await sleep(60); continue; }
+      const slice = Math.min(60, left);
+      await sleep(slice / state.speed);
+      left -= slice;
+    }
+  }
+  async function animateToken(prevEl, curEl, runId, color) {
+    const token = els.token;
+    const p0 = centerOf(prevEl), p1 = centerOf(curEl);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y, dist = Math.hypot(dx, dy);
+    const c = { x: (p0.x + p1.x) / 2, y: Math.min(p0.y, p1.y) - Math.min(90, Math.max(18, dist * 0.18)) };
+    const dur = Math.max(350, dist * 1.3) / state.speed;
+    token.style.display = "block";
+    token.style.background = color;
+    token.style.boxShadow = `0 0 14px ${color}`;
+    let elapsed = 0;
+    while (elapsed < dur && state.runId === runId) {
+      if (state.paused) { await sleep(50); continue; }
+      const step = 30;
+      await sleep(step / state.speed);
+      elapsed += step;
+      const t = Math.min(1, elapsed / dur);
+      const pt = bezier(p0, c, p1, t);
+      token.style.left = (pt.x - 7) + "px";
+      token.style.top = (pt.y - 7) + "px";
+    }
+    if (state.runId !== runId) return;
+    token.style.left = (p1.x - 7) + "px";
+    token.style.top = (p1.y - 7) + "px";
+    await sleepPausable(60, runId);
+    token.style.display = "none";
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+  function appendLog(tag, step, idx, total) {
+    const line = document.createElement("div");
+    line.className = "log-line" + (step.warn ? " warn" : "");
+    line.innerHTML = `<div class="step-head">${String(idx).padStart(2,"0")}/${total} <b>${escapeHtml(tag)}</b></div>${escapeHtml(step.text)}`;
+    els.log.appendChild(line);
+    els.log.scrollTop = els.log.scrollHeight;
+  }
+  function showInfo(id) {
+    const info = MODULE_INFO[id];
+    if (!info) { els.info.innerHTML = '<div class="info-empty">No info for this node.</div>'; return; }
+    els.info.innerHTML =
+      `<div class="info-head"><span>module</span><span class="info-meta">${escapeHtml(info[1])}</span></div>` +
+      `<div class="info-name">${escapeHtml(info[0])}</div>` +
+      `<div class="info-text">${info[2]}</div>` +
+      `<div class="info-meta" style="margin-top:8px">${escapeHtml(info[3])}</div>`;
+    document.querySelectorAll(".node.selected").forEach(n => n.classList.remove("selected"));
+    const el = nodeEl(id); if (el) el.classList.add("selected");
+  }
+
+  async function run() {
+    if (state.running && !state.paused) {
+      state.paused = true; els.run.textContent = "▶ Resume"; return;
+    }
+    if (state.running && state.paused) {
+      state.paused = false; els.run.textContent = "⏸ Pause"; return;
+    }
+    const runId = ++state.runId;
+    state.running = true; state.paused = false;
+    els.run.textContent = "⏸ Pause";
+    clearMarks();
+    els.log.innerHTML = "";
+    els.edges.innerHTML = "";
+    els.token.style.display = "none";
+    const steps = STEPS[state.scenario];
+    els.scenarioLine.textContent = SCENARIOS[state.scenario];
+    let prevEl = null;
+    for (let i = 0; i < steps.length; i++) {
+      if (state.runId !== runId) break;
+      const step = steps[i];
+      const curEl = nodeEl(step.node);
+      if (!curEl) continue;
+      if (prevEl) { drawTrail(prevEl, curEl, step.warn ? "#d29922" : "#4da3ff"); await animateToken(prevEl, curEl, runId, step.warn ? "#d29922" : "#4da3ff"); }
+      if (state.runId !== runId) break;
+      document.querySelectorAll(".node.active").forEach(n => n.classList.remove("active"));
+      curEl.classList.add("active");
+      if (step.warn) curEl.classList.add("warned");
+      pulse(step.node);
+      els.stepCount.textContent = `Step ${i + 1} / ${steps.length}`;
+      appendLog(step.module || step.node, step, i + 1, steps.length);
+      showInfo(step.node);
+      prevEl = curEl;
+      await sleepPausable(i === steps.length - 1 ? 500 : 750, runId);
+    }
+    if (state.runId === runId) {
+      state.running = false; state.paused = false; els.run.textContent = "▶ Start";
+      els.token.style.display = "none";
+    }
+  }
+
+  function selectScenario(n) {
+    state.runId++;
+    state.running = false; state.paused = false;
+    state.scenario = n;
+    els.run.textContent = "▶ Start";
+    clearMarks(); els.log.innerHTML = ""; els.edges.innerHTML = "";
+    els.token.style.display = "none";
+    els.scenarioLine.textContent = SCENARIOS[n];
+    els.stepCount.textContent = `Step 0 / ${STEPS[n].length}`;
+    document.querySelectorAll("#segScenario button").forEach(b => b.classList.toggle("on", Number(b.dataset.s) === n));
+    const first = STEPS[n][0];
+    if (first) showInfo(first.node);
+  }
+
+  els.seg.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-s]");
+    if (b) selectScenario(Number(b.dataset.s));
+  });
+  els.run.addEventListener("click", run);
+  els.reset.addEventListener("click", () => selectScenario(state.scenario));
+  els.speed.addEventListener("input", () => { state.speed = Number(els.speed.value) || 1.4; });
+  document.querySelectorAll(".node").forEach(n => n.addEventListener("click", () => showInfo(n.id)));
+
+  selectScenario(0);
+})();
+</script>
+</body>
+</html>
