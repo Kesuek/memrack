@@ -57,6 +57,13 @@
   .linkcol { display:flex; flex-direction:column; gap:8px; align-items:stretch; padding-top:16px; }
   .linklabel { font:9px var(--mono); color:#5d6b7d; text-align:center; padding:2px 0; line-height:1.5; }
 
+  .memory-frame { position:relative; border:2px solid #3b4c63; border-radius:16px; padding:22px 12px 12px;
+                  background:linear-gradient(180deg, rgba(199,146,234,.035), rgba(77,163,255,.04)); min-width:0; }
+  .memory-frame > .frame-label { position:absolute; top:-9px; left:16px; padding:1px 9px; background:var(--bg);
+                  border:1px solid #3b4c63; border-radius:7px; font:700 10px var(--mono); letter-spacing:1px;
+                  text-transform:uppercase; color:#b8c9dd; }
+  .memory-frame > .frame-note { position:absolute; top:-8px; right:14px; padding:1px 8px; background:var(--bg);
+                  font:9px var(--mono); color:#5d6b7d; }
   .bands { display:flex; flex-direction:column; gap:10px; min-width:0; }
   .band { border-radius:12px; padding:9px 10px 10px; border:1px solid var(--line); position:relative; }
   .band.wm-band { background:rgba(199,146,234,.06); border-color:rgba(199,146,234,.35); }
@@ -165,8 +172,11 @@
         <!-- connector lane left -->
         <div class="linkcol"><div class="linklabel">observe ·<br>search · write<br>↓ into WM/LTM</div></div>
 
-        <!-- CENTER: the two memories, stacked -->
-        <div class="bands">
+        <!-- CENTER: the two memories, stacked inside ONE frame -->
+        <div class="memory-frame">
+          <span class="frame-label">memrack · memory</span>
+          <span class="frame-note">everything inside this frame is memory — tools, adapters, daemon, dashboard stay outside</span>
+          <div class="bands">
           <!-- WORKING MEMORY (top band) -->
           <div class="band wm-band">
             <div class="band-head"><b>WORKING MEMORY</b><span>derived &amp; turn-coupled · optional (switchable off) · never owns truth · reads LTM through its search API only</span></div>
@@ -184,9 +194,8 @@
                 <div class="node proto wm" id="wmSelect"><span class="lay">WM</span><div class="nm">wm · selection</div><div class="ds">hysteresis (enter 4 / keep 1), token budget</div></div>
               </div>
               <div class="sub">
-                <h5>Ops · Telemetry</h5>
+                <h5>Ops (agent-neutral)</h5>
                 <div class="node planned wm" id="wmOps"><span class="lay">WM</span><div class="nm">wm · ops</div><div class="ds">observe / recall / publish / snapshot / advance_turn / reset</div></div>
-                <div class="node planned" id="telemetry"><span class="lay">L4</span><div class="nm">telemetry + dashboard</div><div class="ds">hit ratio, selected tokens, evicted pins</div></div>
               </div>
               <div class="sub">
                 <h5>Kernel (shared)</h5>
@@ -223,6 +232,7 @@
               </div>
             </div>
           </div>
+          </div>
         </div>
 
         <!-- connector lane right -->
@@ -233,6 +243,8 @@
           <h3>Context Adapters</h3>
           <div class="node planned adapter" id="hermesCtx"><span class="lay">L5</span><div class="nm">hermes · ContextEngine</div><div class="ds">select_context = WM; compress → built-in; on_turn_complete</div></div>
           <div class="node planned adapter" id="openclawCtx"><span class="lay">L5</span><div class="nm">openclaw · context engine</div><div class="ds">later: assemble / afterTurn / compact</div></div>
+          <h3 style="margin-top:6px">Observability</h3>
+          <div class="node planned" id="telemetry"><span class="lay">L4</span><div class="nm">telemetry + dashboard</div><div class="ds">hit ratio, selected tokens, evicted pins, live pinboard</div></div>
         </div>
       </div>
     </div>
@@ -348,7 +360,7 @@
     "wmRecall": ["wm · recall", "WM · L1 · planned", "Agent-neutral recall operations: query preparation, tiered parallel search with budget, publish on arrival, generation guard. A slow vector search never blocks the conversation.", "Docking: wm.ops.recall / publish; depends on the LTM search API."],
     "wmSelect": ["wm · selection", "WM · L1 · proto", "Deterministic selection: prior active pins keep their order while on the board (cache stability); entering needs enter_score 4, staying only keep_score 1 (hysteresis); token budget from 4 chars/token estimate; overflow is reported as dropped with reason budget/max_items/low_score.", "Docking: Selector(SelectionPolicy).select(snapshot) → Selection(block, chosen, dropped, tokens)."],
     "wmOps": ["wm · ops", "WM · L1 · planned", "Agent-neutral operation surface of the working memory: observe / recall / publish / snapshot / advance_turn / reset. Hermes hooks translate into these ops; another agent adapter (OpenClaw later) translates its own lifecycle into the same ops. This keeps Hermes out of the WM internals.", "Docking: wm.ops.*; scope-bound (ScopeKey)."],
-    "telemetry": ["telemetry + dashboard", "interface · L4 · planned", "Counters and the daemon-served single-page UI: prompt/cache_read/cache_write tokens, recall and selected tokens, context utilisation, compaction count, recall latency, evicted pins, hit ratio; live pinboard view (activated / refreshed / fading / injected / dropped with reason).", "Docking: reads telemetry counters; config writes go to the daemon config (single truth)."],
+    "telemetry": ["telemetry + dashboard", "observability · L4 · planned · outside the memory frame", "Counters and the daemon-served single-page UI: prompt/cache_read/cache_write tokens, recall and selected tokens, context utilisation, compaction count, recall latency, evicted pins, hit ratio; live pinboard view (activated / refreshed / fading / injected / dropped with reason).", "Docking: reads telemetry counters; config writes go to the daemon config (single truth)."],
     "contracts": ["contracts", "kernel · L0 · proto · shared", "Pure value objects shared across boundaries: ScopeKey(profile, client, session) — every call carries its scope (MemoryProvider multiplexing contract), SearchRequest, hit_key, query_tokens, jaccard, estimate_tokens, union_modes. Imported by both bands; core imports no Hermes.", "Docking: memrack_core.contracts."],
     "kernelLtm": ["config · paths", "kernel · L0 · planned", "Kernel of the LTM side: one config truth per runtime mode (embedded: profile config; daemon: daemon config), scope directories for stores, logger. Daemon writes its config via the dashboard/API; the Hermes side keeps only daemon_url + profile scope.", "Docking: memrack_core.config / paths."],
     "flowSearch": ["explicit_search flow", "LTM flow · L2 · proto", "Orchestrates one explicit search: build SearchRequest, capability routing from cards, parallel fan-out via executor, RRF fusion, limit, heat touch, cache_scope. No WM involved — the LTM works without a conversation.", "Docking: explicit_search(backends, cards, SearchRequest) → answer dict."],
