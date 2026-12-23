@@ -1,0 +1,8 @@
+name: memrack-dev
+version: 0.1.0
+description: "memrack dev bridge — Hermes SDK adapter over memrack_core: the rack search as a declared tool and a memory-provider shell (SDK-only imports)."
+author: Kesuek
+license: MIT
+provides_tools:
+  - memrack_search
+  - memrack_status
