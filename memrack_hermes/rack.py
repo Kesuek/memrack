@@ -12,17 +12,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
-try:  # packaged plugin: the core lives inside the plugin directory
-    from .memrack_core.contracts import SearchRequest
-    from .memrack_core.ltm.search_flow import explicit_search
-except ImportError:  # repo checkout: memrack_core/ sits beside memrack_hermes/
-    import sys
-
-    _root = str(Path(__file__).resolve().parent.parent)
-    if _root not in sys.path:
-        sys.path.insert(0, _root)
-    from memrack_core.contracts import SearchRequest
-    from memrack_core.ltm.search_flow import explicit_search
+from ._core import SearchRequest, explicit_search
 
 
 def backend_card(backend: Any) -> dict[str, Any]:
@@ -123,3 +113,8 @@ class RackService:
 
     def status(self) -> dict[str, Any]:
         return self.rack().status()
+
+
+#: One service per activation: ``@plugin.setup`` binds it to the profile home;
+#: tools and the memory provider share it.
+SERVICE = RackService()

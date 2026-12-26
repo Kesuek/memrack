@@ -17,14 +17,14 @@ from typing import Annotated
 from hermes_sdk import Plugin, SetupContext, ToolCall, ToolParams
 from pydantic import Field
 
+from ._core import RecallHint, clean_keywords
 from .provider import MemrackProvider
-from .rack import RackService
+from .rack import SERVICE as _service
+from .wm import HINTS, scope_key
 
 __version__ = "0.1.0-tech"
 
 plugin = Plugin()
-
-_service = RackService()
 
 
 class SearchParams(ToolParams):
@@ -34,6 +34,12 @@ class SearchParams(ToolParams):
     mode: str = "all"
     backend: str | None = None
     limit: int = 8
+
+
+class RecallTermsParams(ToolParams):
+    """Keywords the model wants preloaded for the next turn."""
+
+    keywords: Annotated[list[str], Field(description="2-6 short keywords (no # prefix)")]
 
 
 @plugin.setup
@@ -55,6 +61,17 @@ def memrack_status(ctx: ToolCall) -> dict:
     answer = _service.status()
     answer["version"] = __version__
     return answer
+
+
+@plugin.tool
+def memrack_recall_terms(ctx: ToolCall, params: RecallTermsParams) -> dict:
+    """Provide 2-6 keywords (people, topics, open points) so memrack can preload memories for the next turn. This is a hint, not a search; it returns immediately."""
+    keywords = clean_keywords(params.keywords)
+    if not keywords:
+        return {"stored": False, "reason": "no keywords"}
+    scope = scope_key(ctx.services.profile_home, ctx.session_id)
+    hint = RecallHint(keywords, source="tool", turn=0, session=ctx.session_id)
+    return {"stored": HINTS.put(scope, hint), "keywords": list(keywords)}
 
 
 plugin.memory(MemrackProvider)

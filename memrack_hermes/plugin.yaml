@@ -4,5 +4,6 @@ description: "memrack dev bridge — Hermes SDK adapter over memrack_core: the r
 author: Kesuek
 license: MIT
 provides_tools:
+  - memrack_recall_terms
   - memrack_search
   - memrack_status
