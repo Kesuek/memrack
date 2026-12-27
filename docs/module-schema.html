@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memrack — Modul-Schema (Rewrite)</title>
+<style>
+  :root { --gap: 10px; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px 20px 28px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: var(--foreground, #e6e6e6); background: var(--card, #141414); }
+  h1 { font-size: 20px; margin: 0 0 2px; }
+  .sub { color: var(--muted-foreground, #9a9a9a); font-size: 12.5px; margin-bottom: 14px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 12px; color: var(--muted-foreground, #9a9a9a); margin-bottom: 14px; }
+  .meta b { color: var(--foreground, #e6e6e6); font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; margin-bottom: 16px; }
+  .key { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 26px; height: 12px; border-radius: 3px; border: 1px solid var(--border, #333); }
+  .sw.kernel { background: color-mix(in srgb, var(--accent, #4f8cff) 30%, transparent); }
+  .sw.ltm { background: color-mix(in srgb, var(--accent, #4f8cff) 14%, transparent); }
+  .sw.wm { background: color-mix(in srgb, #f0a040 16%, transparent); }
+  .sw.top { background: transparent; border-style: dashed; }
+  .stack { display: flex; flex-direction: column; gap: var(--gap); }
+  .layer { border: 1px solid var(--border, #333); border-radius: 10px; padding: 10px 12px 12px; }
+  .layer.kernel { border-color: color-mix(in srgb, var(--accent, #4f8cff) 55%, var(--border, #333)); }
+  .layer.wm { border-color: color-mix(in srgb, #f0a040 55%, var(--border, #333)); }
+  .layer.dashed { border-style: dashed; }
+  .ltag { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted-foreground, #9a9a9a); margin-bottom: 8px; }
+  .ltag b { color: var(--foreground, #e6e6e6); }
+  .duo { display: grid; grid-template-columns: 1.35fr 1fr; gap: var(--gap); }
+  .duo2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); }
+  .cols { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
+  .group { border: 1px dashed color-mix(in srgb, var(--border, #333) 80%, transparent); border-radius: 8px; padding: 8px; flex: 1 1 150px; min-width: 150px; }
+  .gname { font-size: 10.5px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted-foreground, #9a9a9a); margin-bottom: 6px; }
+  .mods { display: flex; flex-direction: column; gap: 5px; }
+  .mod { border: 1px solid var(--border, #333); border-radius: 6px; padding: 5px 7px; padding-right: 22px; background: color-mix(in srgb, var(--card, #141414) 60%, transparent); position: relative; }
+  .mod .tick { position: absolute; top: 4px; right: 6px; font-size: 12px; line-height: 1; color: var(--muted-foreground, #9a9a9a); opacity: .55; }
+  .mod.done { border-color: #2f9e5f; background: color-mix(in srgb, #2f9e5f 12%, transparent); opacity: 1; }
+  .mod.done .tick { color: #3ecf6e; opacity: 1; font-weight: 700; }
+  .mod.done .n::after { content: none; }
+  .legend .dot { display:inline-block; width: 12px; height: 12px; border-radius: 50%; border: 1px solid var(--border, #333); }
+  .legend .dot.ok { background:#3ecf6e; border-color:#2f9e5f; }
+  .mod .n { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; }
+  .mod .d { font-size: 10.5px; color: var(--muted-foreground, #9a9a9a); line-height: 1.25; }
+  .mod.soon { border-style: dashed; opacity: .78; }
+  .mod.soon .n::after { content: " …"; color: var(--muted-foreground, #9a9a9a); }
+  .mod.k { border-color: color-mix(in srgb, var(--accent, #4f8cff) 45%, var(--border, #333)); }
+  .mod.w { border-color: color-mix(in srgb, #f0a040 40%, var(--border, #333)); }
+  .arrow { text-align: center; color: var(--muted-foreground, #9a9a9a); font-size: 11.5px; line-height: 1; user-select: none; }
+  .rules { margin-top: 18px; display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); }
+  .panel { border: 1px solid var(--border, #333); border-radius: 10px; padding: 10px 12px; }
+  .panel h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted-foreground, #9a9a9a); font-weight: 600; }
+  .panel ol { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.5; }
+  .panel table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .panel th, .panel td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--border, #333); }
+  .panel th { color: var(--muted-foreground, #9a9a9a); font-weight: 600; font-size: 11px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+  @media (max-width: 760px) { .duo, .duo2, .rules { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <h1>memrack — Modul-Schema</h1>
+  <div class="sub">Rewrite, Branch <code>feature/core-prototype</code> (von v0.12.0) · Stand 2026-12-27 · ein Modul = Ordner + öffentliche API + eigene Tests</div>
+  <div class="meta">
+    <span><b>L0</b> Kernel (geteilt LTM+WM)</span>
+    <span><b>L1</b> LTM + WM</span>
+    <span><b>L2</b> Flows</span>
+    <span><b>L3</b> Client</span>
+    <span><b>L4</b> Tools / Daemon</span>
+    <span><b>L5</b> Adapter (Hermes)</span>
+  </div>
+  <div class="legend">
+    <span class="key"><span class="sw kernel"></span>Kernel (beide)</span>
+    <span class="key"><span class="sw ltm"></span>LTM</span>
+    <span class="key"><span class="sw wm"></span>WM</span>
+    <span class="key"><span class="sw top"></span>später / geplant (gestrichelt)</span>
+    <span class="key"><span class="dot ok"></span><b>✓ grün = fertig</b> (im Rewrite implementiert, Tests grün)</span>
+    <span class="key">Pfeile: „darf importieren“ — nur nach unten erlaubt, nie seitlich/ nach oben</span>
+  </div>
+
+  <div class="stack">
+
+    <!-- L5 -->
+    <div class="layer dashed">
+      <div class="ltag"><b>L5</b> · Adapter (Hermes-SDK-only) — die Außenhaut, versteht embedded &amp; daemon</div>
+      <div class="cols">
+        <div class="group" style="flex:1 1 220px">
+          <div class="gname">memrack_hermes/ (Katalog-Plugin)</div>
+          <div class="mods">
+            <div class="mod soon"><div class="n">provider.py</div><div class="d">MemoryProvider-Bridge: prefetch/sync_turn/Tools → MemoryClient</div></div>
+            <div class="mod soon"><div class="n">context_engine.py</div><div class="d">ContextEngine-Plugin: select_context = WM, on_turn_complete = Ingest</div></div>
+            <div class="mod soon"><div class="n">__init__.py · plugin.yaml</div><div class="d">@plugin.tool-Deklarationen, Modus-Auflösung embedded|daemon</div></div>
+          </div>
+        </div>
+        <div class="group" style="flex:1 1 180px">
+          <div class="gname">externe Clients</div>
+          <div class="mods">
+            <div class="mod soon"><div class="n">mcp client · Codex/Claude</div><div class="d">tools/list · tools/call über MCP</div></div>
+            <div class="mod soon"><div class="n">openclaw (später)</div><div class="d">Referenzclient, Annahmen erst verifizieren</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow">▲ L5 → L3 (Client) · L5 → L4 (Daemon REST/MCP)</div>
+
+    <!-- L4 -->
+    <div class="layer dashed">
+      <div class="ltag"><b>L4</b> · Tools &amp; Daemon — Fassaden über derselben Service-Schicht</div>
+      <div class="duo2">
+        <div class="group">
+          <div class="gname">tools/ (agentenneutral)</div>
+          <div class="mods">
+            <div class="mod soon"><div class="n">registry.py</div><div class="d">ToolSpecs (8 Built-ins) — Hermes-Schemas, MCP, REST speisen</div></div>
+            <div class="mod soon"><div class="n">namechain.py</div><div class="d">memrack__&lt;provider&gt;__&lt;tool&gt;, 64-Cap, fail-closed</div></div>
+            <div class="mod soon"><div class="n">mirror.py</div><div class="d">Tool-Mirror-Map, Dispatch zurück zum Provider</div></div>
+          </div>
+        </div>
+        <div class="group">
+          <div class="gname">daemon/ (nur LTM)</div>
+          <div class="mods">
+            <div class="mod soon"><div class="n">app.py · auth.py</div><div class="d">REST /v1/* (OpenAPI) + Loopback-Token 0600</div></div>
+            <div class="mod soon"><div class="n">jobs.py · store_migrate.py</div><div class="d">Job-Worker, Store-Migration mit Rollback</div></div>
+            <div class="mod soon"><div class="n">mcp.py · dashboard/</div><div class="d">MCP-Adapter (gleiche Registry), Web-UI liest metrics-Snapshot</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow">▲ L4 → L3 (MemoryClient) · L4 → L1 LTM (Service-Schicht) · L4 → L0</div>
+
+    <!-- L3 -->
+    <div class="layer dashed">
+      <div class="ltag"><b>L3</b> · Client — die Transportgrenze („Bus“ nach außen)</div>
+      <div class="cols">
+        <div class="mod soon" style="flex:1 1 100%">
+          <div class="n">client.py</div>
+          <div class="d"><code>MemoryClient</code>-Protokoll über Contracts: <code>LocalMemoryClient</code> (embedded, in-process) · <code>DaemonMemoryClient</code> (HTTP) · Modus <code>embedded | daemon | degraded</code> (ehrlich, kein stiller Zweit-Store)</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="arrow">▲ L3 → L2 (Flows) im embedded-Modus · L3 → L4 Daemon im daemon-Modus</div>
+
+    <!-- L2 -->
+    <div class="layer dashed">
+      <div class="ltag"><b>L2</b> · Flows — reine Orchestratoren (kein YAML, keine Engine)</div>
+      <div class="cols">
+        <div class="mod soon" style="flex:1 1 160px"><div class="n">explicit_search.py</div><div class="d">Scope → Routing → LTM-Suche → Antwort</div></div>
+        <div class="mod soon" style="flex:1 1 160px"><div class="n">automatic_recall.py</div><div class="d">Hints → gestufte Suche → WM publish</div></div>
+        <div class="mod soon" style="flex:1 1 160px"><div class="n">context_selection.py</div><div class="d">WM snapshot → Selektion → Tail-Block</div></div>
+        <div class="mod soon" style="flex:1 1 160px"><div class="n">maintenance.py</div><div class="d">Turn-Ende: decay → refresh → evict → ingest</div></div>
+      </div>
+    </div>
+
+    <div class="arrow">▲ L2 → L1 (nutzt LTM &amp; WM, aber nur deren öffentliche API) · L2 → L0</div>
+
+    <!-- L1 -->
+    <div class="duo">
+      <div class="layer">
+        <div class="ltag"><b>L1 · LTM</b> — Long-Term Memory (lüft ohne Gesprächslebenszyklus; kennt WM nie)</div>
+        <div class="cols">
+          <div class="group">
+            <div class="gname">Fundament</div>
+            <div class="mods">
+              <div class="mod"><div class="n">sdk.py</div><div class="d">MemrackBackend-Basis, card_modes, fts-Helfer</div></div>
+              <div class="mod"><div class="n">cards.py · capabilities.py</div><div class="d">Card als Datum; Modi dynamisch aus Cards</div></div>
+            </div>
+          </div>
+          <div class="group">
+            <div class="gname">Rack &amp; Suche</div>
+            <div class="mods">
+              <div class="mod"><div class="n">registry.py · docking.py · conformance.py</div><div class="d">Discovery, Park/Uninstall-Grace, Card-vs-Code-Prüflauf</div></div>
+              <div class="mod"><div class="n">rack.py</div><div class="d">Mitgliedschaft, Cards, Status</div></div>
+              <div class="mod"><div class="n">executor.py · rrf.py</div><div class="d">paralleler Fan-out (Budget, Teilresultate) · RRF 60 + collapse</div></div>
+              <div class="mod"><div class="n">search_flow.py</div><div class="d">explicit search: Routing → parallel → RRF → touch, cache_scope</div></div>
+            </div>
+          </div>
+          <div class="group">
+            <div class="gname">Schreiben</div>
+            <div class="mods">
+              <div class="mod"><div class="n">write.py</div><div class="d">Write/Mirror, Dedupe, Event-Invalidierung</div></div>
+              <div class="mod"><div class="n">ingest.py</div><div class="d">chunk → ingest_jobs → Worker, Checkpoints/Resume</div></div>
+            </div>
+          </div>
+          <div class="group">
+            <div class="gname">backends/</div>
+            <div class="mods">
+              <div class="mod"><div class="n">base_db.py</div><div class="d">Stdlib-Floor: facts+pointers+FTS5, 0600</div></div>
+              <div class="mod"><div class="n">state_epi.py</div><div class="d">state.db, read-only</div></div>
+              <div class="mod"><div class="n">wiki.py</div><div class="d">Markdown, mtime-Pass, L&lt;n&gt;-Targets</div></div>
+              <div class="mod"><div class="n">vec.py</div><div class="d">sqlite-vec, nomic/ollama, Chunk-Sidecar</div></div>
+              <div class="mod"><div class="n">catalog_proxy.py</div><div class="d">docked Provider als Backend</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="layer wm">
+        <div class="ltag"><b>L1 · WM</b> — Working Memory (abschaltbar; liest LTM nur via Contracts/Client-API)</div>
+        <div class="mods">
+          <div class="mod w"><div class="n">pinboard.py</div><div class="d">Pinnwand: Eintrag, −1/Turn, Refresh nur durch frische Treffer, Eviction, Scope, Coverage</div></div>
+          <div class="mod w"><div class="n">recall.py</div><div class="d">automatischer Recall: Query-Aufbereitung → gestufte Suche → publish, Generation-Guard</div></div>
+          <div class="mod w"><div class="n">selection.py</div><div class="d">Snapshot → Dedupe → Priorität → Tokenbudget → Hysterese (4/1) → Tail-Block</div></div>
+          <div class="mod w"><div class="n">ops.py</div><div class="d">observe / recall / publish / snapshot / advance_turn / reset</div></div>
+        </div>
+        <div class="ltag" style="margin-top:10px"><b>Grenze:</b> WM → LTM (einseitig, nur Such-/Client-API), LTM → WM verboten</div>
+      </div>
+    </div>
+
+    <div class="arrow">▲ L1 (LTM+WM) → L0 (Kernel) — beide importieren nur L0, nie sich gegenseitig außer WM→LTM-API</div>
+
+    <!-- L0 -->
+    <div class="layer kernel">
+      <div class="ltag"><b>L0 · Kernel</b> — geteilt von LTM &amp; WM, Hermes-frei, stdlib-only, append-only Contracts</div>
+      <div class="cols">
+        <div class="mod k" style="flex:1 1 130px"><div class="n">contracts.py</div><div class="d">ScopeKey · SearchRequest · Hit · Card · SearchAnswer · IngestJob (später Hint · Pin · SelectionPolicy)</div></div>
+        <div class="mod k" style="flex:1 1 110px"><div class="n">paths.py</div><div class="d">Scope-Dirs, Store-Pfade, Rechte (0600)</div></div>
+        <div class="mod k" style="flex:1 1 110px"><div class="n">config.py</div><div class="d">eine Wahrheit je Modus; Abschnitte ltm + wm</div></div>
+        <div class="mod k" style="flex:1 1 110px"><div class="n">log.py</div><div class="d">Logger, keine Prints</div></div>
+        <div class="mod k" style="flex:1 1 120px"><div class="n">events.py</div><div class="d">synchroner Event-Seam: WriteCommitted · TurnCompleted · IngestEnqueued · MembershipChanged</div></div>
+        <div class="mod k" style="flex:1 1 130px"><div class="n">telemetry.py</div><div class="d">Counter/Gauge/Timer `ltm.*` / `wm.*` / `kernel.*`; snapshot() → Dashboard</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="rules">
+    <div class="panel">
+      <h3>Import-Gesetze (per Test)</h3>
+      <ol>
+        <li><code>memrack_core</code> importiert nie Hermes (<code>agent.*</code>, <code>hermes_*</code>, <code>plugins.*</code>) — nur <code>memrack_hermes</code> darf hermes_sdk.</li>
+        <li>LTM importiert nie WM oder Flows; WM liest LTM nur über Contracts/Client-API.</li>
+        <li>Nur nach oben: L0 ← L1 ← L2 ← L3 ← L4 ← L5. Seitwärts-Importe zwischen Modulen derselben Schicht verboten (außer Contracts).</li>
+        <li>Module sprechen nur über <code>contracts.py</code>-Formen + eigene öffentliche API; keine Fremd-Interna.</li>
+        <li>Ergebnis-JSON der Tools bleibt formgleich; Adapter formatieren nicht um.</li>
+        <li>Kein Bus: Contracts + Event-Seam + MemoryClient-Transport; <code>ingest_jobs</code> (SQLite) = einzige persistente Queue.</li>
+      </ol>
+    </div>
+    <div class="panel">
+      <h3>Wellen (Reihenfolge des Rewrites)</h3>
+      <table>
+        <tr><th>Slice</th><th>Module</th><th>Status</th></tr>
+        <tr><td>L0</td><td>kernel/* (6 Module, geteilt)</td><td>nächste</td></tr>
+        <tr><td>L1</td><td>ltm/sdk.py</td><td>offen</td></tr>
+        <tr><td>L2</td><td>ltm/backends/base_db.py</td><td>offen</td></tr>
+        <tr><td>L3</td><td>ltm/cards.py · capabilities.py</td><td>offen</td></tr>
+        <tr><td>L4</td><td>ltm/registry · docking · conformance</td><td>offen</td></tr>
+        <tr><td>L5</td><td>ltm/backends/{state_epi,wiki,vec}</td><td>offen</td></tr>
+        <tr><td>L6</td><td>ltm/{executor,rrf,search_flow,rack}</td><td>offen</td></tr>
+        <tr><td>L7</td><td>ltm/write.py</td><td>offen</td></tr>
+        <tr><td>L8</td><td>ltm/ingest.py</td><td>offen</td></tr>
+        <tr><td>—</td><td>WM · Flows · Client · Hermes · Daemon</td><td>danach</td></tr>
+      </table>
+    </div>
+  </div>
+<script>
+  // Status-Marker: jedes Modul bekommt oben rechts einen Haken.
+  // Fertig = Klasse "done" am .mod-Element (dann grünes ✓), sonst grauer ○.
+  document.querySelectorAll('.mod').forEach(function (m) {
+    if (m.classList.contains('soon')) return;
+    var s = document.createElement('span');
+    s.className = 'tick';
+    s.textContent = m.classList.contains('done') ? '✓' : '○';
+    s.title = m.classList.contains('done') ? 'fertig' : 'offen';
+    m.appendChild(s);
+  });
+</script>
+</body>
+</html>
