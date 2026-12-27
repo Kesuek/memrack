@@ -184,6 +184,78 @@ def test_missing_rank_uses_99_denominator():
     assert merged[0]["score"] == pytest.approx(1.0 / 159.0)
 
 
+@pytest.mark.parametrize(
+    "bad_rank",
+    [
+        "abc",
+        "",
+        "  ",
+        "-3",
+        None,
+        -3,
+        0,
+        0.5,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        {"nested": 1},
+        [1],
+        object(),
+    ],
+)
+def test_invalid_rank_falls_back_to_99_denominator(bad_rank):
+    merged = rrf_merge([[_hit(rank=bad_rank)]], 8)
+    assert len(merged) == 1
+    assert merged[0]["score"] == pytest.approx(1.0 / 159.0)
+
+
+@pytest.mark.parametrize(
+    ("rank", "effective"),
+    [
+        (1.5, 1),
+        (1.9, 1),
+        (2.0, 2),
+        ("2", 2),
+        (" 3 ", 3),
+        ("1.5", 1),
+    ],
+)
+def test_numeric_rank_values_are_parsed_and_truncated_to_int(rank, effective):
+    merged = rrf_merge([[_hit(rank=rank)]], 8)
+    assert merged[0]["score"] == pytest.approx(1.0 / (RRF_K + effective))
+
+
+def test_bad_rank_orders_below_a_valid_rank():
+    good = _hit(target="good", rank=1, ts="2026-01-01")
+    broken = _hit(target="broken", rank="abc", ts="2026-12-31")
+    merged = rrf_merge([[broken], [good]], 8)
+    assert [m["target"] for m in merged] == ["good", "broken"]
+    assert [m["rank"] for m in merged] == [1, 2]
+
+
+def test_bad_rank_ties_keep_heat_then_ts_then_first_seen_order():
+    heat = _hit(target="heat", rank=None, hits=2, ts="2026-01-01")
+    newer = _hit(target="newer", rank=-1, hits=0, ts="2026-02-01")
+    first = _hit(target="first", rank="abc", hits=0, ts="2026-01-01")
+    merged = rrf_merge([[first], [heat], [newer]], 8)
+    assert [m["target"] for m in merged] == ["heat", "newer", "first"]
+
+
+def test_mixed_good_and_bad_ranks_do_not_leak_exceptions():
+    run = [
+        _hit(target="a", rank="abc"),
+        _hit(target="b", rank=1),
+        _hit(target="c", rank=None),
+        _hit(target="d", rank=2),
+    ]
+    merged = rrf_merge([run], 8)
+    assert [m["target"] for m in merged] == ["b", "d", "a", "c"]
+    assert merged[0]["score"] == pytest.approx(1.0 / 61.0)
+    assert merged[2]["score"] == pytest.approx(1.0 / 159.0)
+
+
 def test_accepts_hit_objects_as_input():
     hits = [Hit(backend="db", kind="fact", target="t1", rank=1, mode="fts", ts="2026-11-06")]
     merged = rrf_merge([hits], 8)

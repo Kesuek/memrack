@@ -4,7 +4,8 @@
 search into a single ranked hit list:
 
 - RRF score with k=60: every contributing hit at rank r adds 1 / (60 + r)
-  (a missing or non-positive rank counts as 99).
+  (a missing, non-numeric, boolean or non-positive rank counts as 99; a
+  numeric rank is truncated to a positive int, and rank parsing never raises).
 - Collapse per target: the pool key is `kernel.contracts.hit_key(hit)` —
   `<backend>:<target>`, or `<backend>:content:<content>` when a hit carries
   no (or a blank) target. Hits of the same backend and target collapse into
@@ -19,6 +20,7 @@ search into a single ranked hit list:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -28,6 +30,41 @@ __all__ = ["RRF_K", "rrf_merge"]
 
 RRF_K: int = 60
 _FALLBACK_RANK = 99
+
+
+def _rank_from_text(text: str) -> int | None:
+    """Truncate a numeric string to int; `None` when it is not numeric."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        number = float(stripped)
+    except ValueError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number)
+
+
+def _rank_of(hit: Mapping[str, Any]) -> int:
+    """Positive rank of one hit; any unusable value counts as 99, never raises."""
+    raw = hit.get("rank")
+    if raw is None or isinstance(raw, bool):
+        return _FALLBACK_RANK
+    if isinstance(raw, int):
+        value: int | None = raw
+    elif isinstance(raw, float):
+        value = int(raw) if math.isfinite(raw) else None
+    elif isinstance(raw, str):
+        value = _rank_from_text(raw)
+    else:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = None
+    if value is None or value <= 0:
+        return _FALLBACK_RANK
+    return value
 
 
 def _as_hit_dict(hit: Any, run_index: int, hit_index: int) -> dict[str, Any]:
@@ -85,9 +122,7 @@ def rrf_merge(runs: Sequence[Sequence[Any]], limit: int) -> list[dict[str, Any]]
                     "cached": hit.get("cached"),
                 }
                 pool[key] = entry
-            entry["score"] += 1.0 / (
-                RRF_K + max(1, int(hit.get("rank") or _FALLBACK_RANK))
-            )
+            entry["score"] += 1.0 / (RRF_K + _rank_of(hit))
             entry["found_by"].append(hit.get("mode") or hit.get("kind"))
 
     merged = list(pool.values())

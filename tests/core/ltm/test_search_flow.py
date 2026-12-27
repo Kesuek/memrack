@@ -378,6 +378,40 @@ def test_engine_error_is_isolated_and_reported():
     assert rs["healthy"]["participation"] == "searched"
 
 
+def test_bad_rank_from_backend_yields_normal_results_not_a_crash():
+    db = FakeBackend(
+        "base-db",
+        ("fts",),
+        hits={"fts": [_hit("base-db", "b:t1", rank="abc")]},
+    )
+    out = explicit_search({"base-db": db}, _cards(db), _req(mode="fts"))
+    assert out["error"] is None
+    assert out["error_kind"] is None
+    assert out["engine_errors"] == []
+    assert len(out["results"]) == 1
+    hit = out["results"][0]
+    assert hit["target"] == "b:t1"
+    assert hit["rank"] == 1
+    assert hit["score"] == pytest.approx(1.0 / 159.0)
+
+
+def test_bad_rank_backend_still_ranks_below_healthy_rank_one():
+    broken = FakeBackend(
+        "broken", ("fts",), hits={"fts": [_hit("broken", "x:1", rank="abc")]}
+    )
+    healthy = FakeBackend(
+        "healthy", ("fts",), hits={"fts": [_hit("healthy", "h:1", rank=1)]}
+    )
+    out = explicit_search(
+        {"broken": broken, "healthy": healthy},
+        _cards(broken, healthy),
+        _req(mode="fts"),
+    )
+    assert out["error"] is None
+    assert [h["backend"] for h in out["results"]] == ["healthy", "broken"]
+    assert out["results"][1]["score"] == pytest.approx(1.0 / 159.0)
+
+
 def test_mixed_error_only_failed_mode_lands_in_engine_errors():
     flaky = FakeBackend(
         "flaky",
