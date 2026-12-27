@@ -63,7 +63,7 @@ __all__ = [
 ]
 
 _SELF = "memrack"
-DEFAULT_ADAPTER_MODULE = "memrack_hermes.catalog_proxy"
+DEFAULT_ADAPTER_MODULE = "memrack_core.ltm.backends._catalog_proxy"
 """Default adapter module the generated binding shim resolves `from_dock` on."""
 
 DEFAULT_RETENTION_DAYS = 14
