@@ -1,0 +1,172 @@
+"""paths.py — profile home to store paths, permissions, no traversal. No module state, no cache."""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .log import get_logger
+
+STORE_DIRNAME: str = "plugin-data/memrack"
+CONFIG_DIRNAME: str = "memrack"
+DOCK_DIRNAME: str = "plugins/memrack/backends.d"
+CACHE_DIRNAME: str = "cache"
+STATE_DB_NAME: str = "state.db"
+MEMRACK_DB_NAME: str = "memrack.db"
+VEC_DB_NAME: str = "vec-index.db"
+CONFIG_FILE_NAME: str = "config.json"
+REMOVED_CARDS_DIRNAME: str = "removed-cards"
+NAME_RE: str = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+
+_LOG = get_logger("kernel.paths")
+_NAME_RE = re.compile(NAME_RE)
+
+
+class PathLawError(ValueError):
+    """Ein Pfad-Gesetz wurde verletzt."""
+
+
+class InvalidNameError(PathLawError):
+    """Name verletzt NAME_RE."""
+
+
+class PathEscapeError(PathLawError):
+    """Pfad verlässt das erlaubte Root."""
+
+
+@dataclass(frozen=True)
+class ScopePaths:
+    home: Path
+
+    @property
+    def store_dir(self) -> Path:
+        return self.home / STORE_DIRNAME
+
+    @property
+    def memrack_db(self) -> Path:
+        return self.store_dir / MEMRACK_DB_NAME
+
+    @property
+    def vec_db(self) -> Path:
+        return self.store_dir / VEC_DB_NAME
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.store_dir / CACHE_DIRNAME
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.cache_dir / "tmp"
+
+    @property
+    def removed_cards_dir(self) -> Path:
+        return self.store_dir / REMOVED_CARDS_DIRNAME
+
+    @property
+    def state_db(self) -> Path:
+        return self.home / STATE_DB_NAME
+
+    @property
+    def config_file(self) -> Path:
+        return self.home / CONFIG_DIRNAME / CONFIG_FILE_NAME
+
+    @property
+    def backends_dir(self) -> Path:
+        return self.home / DOCK_DIRNAME
+
+    def ensure(self) -> "ScopePaths":
+        ensure_dir(self.store_dir)
+        ensure_dir(self.cache_dir)
+        ensure_dir(self.tmp_dir)
+        ensure_dir(self.removed_cards_dir)
+        return self
+
+
+def default_hermes_home() -> Path:
+    raw = os.environ.get("HERMES_HOME", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".hermes"
+
+
+def safe_name(name: str, *, what: str = "name") -> str:
+    text = name.strip() if isinstance(name, str) else ""
+    if not text or _NAME_RE.fullmatch(text) is None:
+        raise InvalidNameError(f"invalid {what} {name!r} (expected pattern {NAME_RE})")
+    return text
+
+
+def profile_home(profile: str, *, root: str | Path | None = None, ensure: bool = False) -> Path:
+    base = Path(root).expanduser() if root is not None else default_hermes_home()
+    if profile == "default":
+        path = base
+    else:
+        path = base / "profiles" / safe_name(profile, what="profile")
+    if ensure:
+        ensure_dir(path)
+    return path
+
+
+def scope_paths(home: str | Path) -> ScopePaths:
+    return ScopePaths(home=Path(home).expanduser().resolve())
+
+
+def contained(root: str | Path, *parts: str) -> Path:
+    root_path = Path(root).expanduser().resolve()
+    cleaned: list[str] = []
+    for part in parts:
+        if not isinstance(part, str) or not part:
+            raise PathEscapeError(f"invalid path component {part!r}")
+        if "/" in part or "\\" in part or part in (".", "..") or os.path.isabs(part):
+            raise PathEscapeError(f"path component {part!r} escapes the root")
+        cleaned.append(part)
+    candidate = root_path.joinpath(*cleaned).resolve()
+    if candidate != root_path and root_path not in candidate.parents:
+        raise PathEscapeError(f"path {candidate} escapes root {root_path}")
+    return candidate
+
+
+def ensure_dir(path: str | Path, *, mode: int = 0o700) -> Path:
+    target = Path(path).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    enforce_mode(target, mode)
+    return target
+
+
+def enforce_mode(path: str | Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError as exc:
+        _LOG.warning("memrack chmod failed for %s: %s", path, exc)
+
+
+def atomic_write_text(path: str | Path, text: str, *, mode: int = 0o600) -> None:
+    target = Path(path).expanduser()
+    parent = target.parent
+    ensure_dir(parent, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(dir=str(parent), prefix=target.name + ".", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def read_text(path: str | Path, default: str | None = None) -> str | None:
+    target = Path(path).expanduser()
+    try:
+        return target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default
+    except OSError as exc:
+        raise PathLawError(f"cannot read {target}: {exc}") from exc

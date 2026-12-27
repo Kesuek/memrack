@@ -1,0 +1,544 @@
+"""config.py — one config truth (JSON at <home>/memrack/config.json): defaults, validation, atomic save."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Mapping
+
+from . import paths
+from .log import get_logger
+
+CONFIG_SCHEMA: int = 1
+LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+MAX_UNKNOWN: int = 64
+
+_LOG = get_logger("kernel.config")
+
+_TRUE_WORDS: tuple[str, ...] = ("true", "1", "yes", "on")
+_FALSE_WORDS: tuple[str, ...] = ("false", "0", "no", "off")
+_MAX_UNKNOWN_WARNINGS = 10
+
+
+class ConfigError(ValueError):
+    """Fehler beim strikten Laden/Schreiben der Config."""
+
+
+class _InvalidValue(Exception):
+    """Interne Marke: Wert ist nicht koerzierbar."""
+
+
+@dataclass
+class LtmConfig:
+    enabled_backends: tuple[str, ...] = ("base-db",)
+    backend: str | None = None
+    auto_enable: bool = False
+    search_top_k: int = 8
+    fanout_timeout_s: float = 5.0
+    prefetch_max_chars: int = 4000
+    dock_retention_days: int = 14
+    embedding_model: str = "nomic-embed-text"
+    ollama_host: str = "http://127.0.0.1:11434"
+    embedding_endpoint: str = "ollama"
+    embedding_base_url: str = ""
+    embedding_api_key_env: str = ""
+    vec_ingest_roots: tuple[str, ...] = ()
+    vec_ingest_async: bool = False
+    vec_backfill_batch: int = 8
+
+
+@dataclass
+class WmConfig:
+    enabled: bool = False
+    pin_max_score: int = 10
+    pin_decay_per_turn: int = 1
+    min_serve_score: int = 3
+    match_threshold: float = 0.5
+    max_seed_queries: int = 5
+    budget_tokens: int = 300
+    max_items: int = 8
+    enter_score: int = 4
+    keep_score: int = 1
+    max_snippet_chars: int = 240
+    hint_max_keywords: int = 8
+    hint_keyword_min_len: int = 2
+    hint_keyword_max_len: int = 40
+    recall_budget_s: float = 2.0
+    recall_limit: int = 8
+
+
+@dataclass
+class Config:
+    path: Path | None = None
+    schema: int = CONFIG_SCHEMA
+    log_level: str = "INFO"
+    ltm: LtmConfig = field(default_factory=LtmConfig)
+    wm: WmConfig = field(default_factory=WmConfig)
+    unknown: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "schema": self.schema,
+            "log_level": self.log_level,
+            "ltm": _section_to_dict(self.ltm),
+            "wm": _section_to_dict(self.wm),
+        }
+        for key in sorted(self.unknown):
+            _place_unknown(data, key, self.unknown[key])
+        return data
+
+    def to_json(self) -> str:
+        return json.dumps(self.as_dict(), indent=2, ensure_ascii=False) + "\n"
+
+
+def default_config() -> Config:
+    return Config()
+
+
+def known_keys() -> dict[str, tuple[str, ...]]:
+    return {
+        "top": ("schema", "log_level"),
+        "ltm": tuple(f.name for f in fields(LtmConfig)),
+        "wm": tuple(f.name for f in fields(WmConfig)),
+    }
+
+
+def load_config(home: str | Path, *, strict: bool = False) -> Config:
+    sp = paths.scope_paths(home)
+    config_file = sp.config_file
+    try:
+        raw = paths.read_text(config_file)
+    except paths.PathLawError as exc:
+        if strict:
+            raise ConfigError(f"config unreadable ({exc})") from exc
+        cfg = Config(path=config_file)
+        cfg.warnings.append(f"config unreadable ({exc}) — defaults used")
+        return cfg
+    if raw is None:
+        return Config(path=config_file)
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        if strict:
+            raise ConfigError(f"config unreadable ({exc})") from exc
+        cfg = Config(path=config_file)
+        cfg.warnings.append(f"config unreadable ({exc}) — defaults used")
+        return cfg
+    if not isinstance(data, dict):
+        reason = f"root is {type(data).__name__}, expected object"
+        if strict:
+            raise ConfigError(f"config unreadable ({reason})")
+        cfg = Config(path=config_file)
+        cfg.warnings.append(f"config unreadable ({reason}) — defaults used")
+        return cfg
+    return _parse_config_dict(data, config_file, strict=strict)
+
+
+def save_config(home: str | Path, cfg: Config) -> Path:
+    sp = paths.scope_paths(home)
+    paths.atomic_write_text(sp.config_file, cfg.to_json(), mode=0o600)
+    return sp.config_file
+
+
+def save_patch(home: str | Path, patch: Mapping[str, Any]) -> Config:
+    if not isinstance(patch, Mapping):
+        raise ConfigError(f"patch must be a mapping, got {type(patch).__name__}")
+    cfg = load_config(home)
+    merged = cfg.as_dict()
+    kk = known_keys()
+    for key, value in patch.items():
+        if key in ("ltm", "wm"):
+            if not isinstance(value, Mapping):
+                raise ConfigError(f"{key}: patch must be an object, got {type(value).__name__}")
+            section = merged.get(key)
+            if not isinstance(section, dict):
+                section = {}
+                merged[key] = section
+            for name, item in value.items():
+                section[name] = item
+        elif key in kk["top"]:
+            merged[key] = value
+        elif key in kk["ltm"]:
+            merged["ltm"][key] = value
+        elif key in kk["wm"]:
+            merged["wm"][key] = value
+        else:
+            merged[key] = value
+    new_cfg = _parse_config_dict(merged, cfg.path, strict=True)
+    save_config(home, new_cfg)
+    return new_cfg
+
+
+# --- parsing and validation ---------------------------------------------------
+
+
+def _parse_config_dict(data: Mapping[str, Any], path: Path | None, *, strict: bool = False) -> Config:
+    cfg = Config(path=path)
+    warnings = cfg.warnings
+
+    if "schema" in data:
+        raw = data["schema"]
+        try:
+            schema = _coerce_int(raw)
+        except _InvalidValue:
+            if strict:
+                raise ConfigError(f"schema: invalid value {raw!r}") from None
+            warnings.append(f"schema: invalid value {raw!r} (default {CONFIG_SCHEMA} used)")
+            schema = CONFIG_SCHEMA
+        cfg.schema = schema
+        if schema != CONFIG_SCHEMA:
+            warnings.append(
+                f"schema: config schema {schema} (expected {CONFIG_SCHEMA}) — reading known fields"
+            )
+
+    if "log_level" in data:
+        raw = data["log_level"]
+        level = raw.strip().upper() if isinstance(raw, str) else ""
+        if level in LOG_LEVELS:
+            cfg.log_level = level
+        else:
+            if strict:
+                raise ConfigError(f"log_level: invalid value {raw!r}") from None
+            warnings.append(f"log_level: invalid value {raw!r} (default 'INFO' used)")
+
+    ltm_data = _section_data(data, "ltm", warnings, strict)
+    wm_data = _section_data(data, "wm", warnings, strict)
+
+    alias_value: bool | None = None
+    if "session_buffer" in ltm_data:
+        raw_alias = ltm_data["session_buffer"]
+        warnings.append("ltm.session_buffer is deprecated; use wm.enabled")
+        try:
+            alias_value = _coerce_bool(raw_alias)
+        except _InvalidValue:
+            if strict:
+                raise ConfigError(f"ltm.session_buffer: invalid value {raw_alias!r}") from None
+            warnings.append(f"ltm.session_buffer: invalid value {raw_alias!r} (ignored)")
+            alias_value = None
+    if alias_value is not None and "enabled" not in wm_data:
+        wm_data = dict(wm_data)
+        wm_data["enabled"] = alias_value
+
+    ltm = _build_section(
+        LtmConfig, "ltm", ltm_data, warnings, strict=strict, skip=("session_buffer",)
+    )
+    _clamp_ltm(ltm, warnings, strict)
+    wm = _build_section(WmConfig, "wm", wm_data, warnings, strict=strict)
+    _clamp_wm(wm, warnings, strict)
+
+    cfg.ltm = ltm
+    cfg.wm = wm
+    _collect_unknown(data, ltm_data, wm_data, cfg)
+    return cfg
+
+
+def _section_data(
+    data: Mapping[str, Any], key: str, warnings: list[str], strict: bool
+) -> dict[str, Any]:
+    if key not in data:
+        return {}
+    raw = data[key]
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if strict:
+        raise ConfigError(f"{key}: must be an object, got {type(raw).__name__}")
+    warnings.append(f"{key}: invalid value {raw!r} (defaults used)")
+    return {}
+
+
+def _build_section(
+    cls: type,
+    prefix: str,
+    data: Mapping[str, Any],
+    warnings: list[str],
+    *,
+    strict: bool,
+    skip: tuple[str, ...] = (),
+) -> Any:
+    section = cls()
+    for f in fields(cls):
+        name = f.name
+        if name in skip or name not in data:
+            continue
+        raw = data[name]
+        dotted = f"{prefix}.{name}"
+        default = f.default
+        if name == "backend":
+            setattr(section, name, _coerce_optional_name(raw, dotted, warnings, strict))
+            continue
+        try:
+            if isinstance(default, bool):
+                value: Any = _coerce_bool(raw)
+            elif isinstance(default, int):
+                value = _coerce_int(raw)
+            elif isinstance(default, float):
+                value = _coerce_float(raw)
+            elif isinstance(default, tuple):
+                value = _coerce_str_tuple(raw)
+            elif isinstance(default, str):
+                value = _coerce_str(raw)
+            else:
+                raise _InvalidValue
+        except _InvalidValue:
+            if strict:
+                raise ConfigError(f"{dotted}: invalid value {raw!r}") from None
+            warnings.append(f"{dotted}: invalid value {raw!r} (default {default!r} used)")
+            continue
+        if dotted == "ltm.enabled_backends":
+            kept: list[str] = []
+            for item in value:
+                try:
+                    kept.append(paths.safe_name(item, what="backend"))
+                except paths.InvalidNameError:
+                    if strict:
+                        raise ConfigError(f"{dotted}: invalid name {item!r}") from None
+                    warnings.append(f"{dotted}: dropped invalid name {item!r}")
+            value = tuple(kept)
+        setattr(section, name, value)
+    return section
+
+
+def _coerce_optional_name(
+    raw: Any, dotted: str, warnings: list[str], strict: bool
+) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            return paths.safe_name(text, what="backend")
+        except paths.InvalidNameError:
+            pass
+    if strict:
+        raise ConfigError(f"{dotted}: invalid name {raw!r}")
+    warnings.append(f"{dotted}: invalid name {raw!r} (default None used)")
+    return None
+
+
+def _clamp_ltm(ltm: LtmConfig, warnings: list[str], strict: bool) -> None:
+    _clamp_field(ltm, "ltm", "search_top_k", 1, 32, warnings, strict)
+    if ltm.fanout_timeout_s <= 0:
+        if strict:
+            raise ConfigError(f"ltm.fanout_timeout_s: value {ltm.fanout_timeout_s!r} must be > 0")
+        warnings.append(
+            f"ltm.fanout_timeout_s: value {ltm.fanout_timeout_s!r} must be > 0 "
+            f"(default {LtmConfig.fanout_timeout_s!r} used)"
+        )
+        ltm.fanout_timeout_s = LtmConfig.fanout_timeout_s
+    _clamp_field(ltm, "ltm", "prefetch_max_chars", 0, None, warnings, strict)
+    _clamp_field(ltm, "ltm", "dock_retention_days", -1, None, warnings, strict)
+    _clamp_field(ltm, "ltm", "vec_backfill_batch", 1, None, warnings, strict)
+
+
+def _clamp_wm(wm: WmConfig, warnings: list[str], strict: bool) -> None:
+    _clamp_field(wm, "wm", "pin_max_score", 1, None, warnings, strict)
+    _clamp_field(wm, "wm", "pin_decay_per_turn", 1, None, warnings, strict)
+    _clamp_field(wm, "wm", "budget_tokens", 0, None, warnings, strict)
+    _clamp_field(wm, "wm", "max_items", 0, None, warnings, strict)
+    _clamp_field(wm, "wm", "recall_limit", 1, 32, warnings, strict)
+    _clamp_field(wm, "wm", "match_threshold", 0.0, 1.0, warnings, strict)
+    _clamp_relative(wm, "wm", "enter_score", "pin_max_score", warnings, strict)
+    _clamp_relative(wm, "wm", "keep_score", "enter_score", warnings, strict)
+    _clamp_relative(wm, "wm", "min_serve_score", "pin_max_score", warnings, strict)
+
+
+def _clamp_field(
+    section: Any,
+    prefix: str,
+    name: str,
+    lo: int | float | None,
+    hi: int | float | None,
+    warnings: list[str],
+    strict: bool,
+) -> None:
+    value = getattr(section, name)
+    new = value
+    if lo is not None and new < lo:
+        new = lo
+    if hi is not None and new > hi:
+        new = hi
+    if new == value:
+        return
+    if strict:
+        raise ConfigError(f"{prefix}.{name}: value {value!r} out of range [{lo}, {hi}]")
+    warnings.append(f"{prefix}.{name}: clamped {value!r} to {new!r}")
+    setattr(section, name, new)
+
+
+def _clamp_relative(
+    section: Any,
+    prefix: str,
+    name: str,
+    limit_name: str,
+    warnings: list[str],
+    strict: bool,
+) -> None:
+    value = getattr(section, name)
+    limit = getattr(section, limit_name)
+    if value <= limit:
+        return
+    if strict:
+        raise ConfigError(
+            f"{prefix}.{name}: value {value!r} exceeds {prefix}.{limit_name} ({limit!r})"
+        )
+    warnings.append(f"{prefix}.{name}: clamped {value!r} to {prefix}.{limit_name} ({limit!r})")
+    setattr(section, name, limit)
+
+
+def _collect_unknown(
+    data: Mapping[str, Any],
+    ltm_data: Mapping[str, Any],
+    wm_data: Mapping[str, Any],
+    cfg: Config,
+) -> None:
+    kk = known_keys()
+    top_known = set(kk["top"]) | {"ltm", "wm"}
+    entries: list[tuple[str, Any]] = []
+    for key, value in data.items():
+        if key in top_known:
+            continue
+        if isinstance(value, Mapping):
+            _flatten(key, value, entries)
+        else:
+            entries.append((key, value))
+    for section, section_data in (("ltm", ltm_data), ("wm", wm_data)):
+        known = set(kk[section])
+        for key, value in section_data.items():
+            if key in known:
+                continue
+            if section == "ltm" and key == "session_buffer":
+                continue
+            if isinstance(value, Mapping):
+                _flatten(f"{section}.{key}", value, entries)
+            else:
+                entries.append((f"{section}.{key}", value))
+    total = len(entries)
+    unknown: dict[str, Any] = {}
+    reported = 0
+    for dotted, value in entries[:MAX_UNKNOWN]:
+        unknown[dotted] = value
+        if reported < _MAX_UNKNOWN_WARNINGS:
+            cfg.warnings.append(f"unknown config key {dotted} (preserved)")
+            reported += 1
+    if total > _MAX_UNKNOWN_WARNINGS:
+        cfg.warnings.append(
+            f"unknown config keys: {total - _MAX_UNKNOWN_WARNINGS} further keys preserved silently"
+        )
+    if total > MAX_UNKNOWN:
+        cfg.warnings.append(
+            f"unknown config keys: {total - MAX_UNKNOWN} dropped (limit {MAX_UNKNOWN})"
+        )
+    cfg.unknown = unknown
+
+
+def _flatten(prefix: str, value: Mapping[str, Any], out: list[tuple[str, Any]]) -> None:
+    if not value:
+        out.append((prefix, {}))
+        return
+    for key, item in value.items():
+        dotted = f"{prefix}.{key}"
+        if isinstance(item, Mapping):
+            _flatten(dotted, item, out)
+        else:
+            out.append((dotted, item))
+
+
+# --- JSON backing forms -------------------------------------------------------
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    return value
+
+
+def _section_to_dict(section: Any) -> dict[str, Any]:
+    return {f.name: _json_value(getattr(section, f.name)) for f in fields(section)}
+
+
+def _place_unknown(data: dict[str, Any], dotted: str, value: Any) -> None:
+    parts = dotted.split(".")
+    node: dict[str, Any] = data
+    for part in parts[:-1]:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            node[part] = child
+        node = child
+    node[parts[-1]] = value
+
+
+# --- coercion helpers ---------------------------------------------------------
+
+
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in _TRUE_WORDS:
+            return True
+        if word in _FALSE_WORDS:
+            return False
+    raise _InvalidValue
+
+
+def _coerce_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise _InvalidValue
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value)
+        raise _InvalidValue
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            raise _InvalidValue from None
+    raise _InvalidValue
+
+
+def _coerce_float(value: Any) -> float:
+    if isinstance(value, bool):
+        raise _InvalidValue
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            raise _InvalidValue from None
+    raise _InvalidValue
+
+
+def _coerce_str(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    raise _InvalidValue
+
+
+def _coerce_str_tuple(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        items: list[Any] = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        raise _InvalidValue
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise _InvalidValue
+        text = item.strip()
+        if text:
+            out.append(text)
+    return tuple(out)

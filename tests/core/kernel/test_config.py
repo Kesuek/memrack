@@ -1,0 +1,190 @@
+"""tests/core/kernel/test_config.py — contract tests for memrack_core.kernel.config."""
+
+import dataclasses
+import json
+
+import pytest
+
+from memrack_core.kernel.config import (
+    CONFIG_SCHEMA,
+    Config,
+    ConfigError,
+    LtmConfig,
+    WmConfig,
+    default_config,
+    known_keys,
+    load_config,
+    save_config,
+    save_patch,
+)
+
+
+def _write_cfg(home, obj):
+    d = home / "memrack"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps(obj), encoding="utf-8")
+    return home
+
+
+def test_default_config_values():
+    cfg = default_config()
+    assert cfg.schema == CONFIG_SCHEMA == 1
+    assert cfg.log_level == "INFO"
+    # 15 ltm Defaults exakt (SPEC §1.4 / design 4.1)
+    assert cfg.ltm == LtmConfig(
+        enabled_backends=("base-db",), backend=None, auto_enable=False,
+        search_top_k=8, fanout_timeout_s=5.0, prefetch_max_chars=4000,
+        dock_retention_days=14, embedding_model="nomic-embed-text",
+        ollama_host="http://127.0.0.1:11434", embedding_endpoint="ollama",
+        embedding_base_url="", embedding_api_key_env="", vec_ingest_roots=(),
+        vec_ingest_async=False, vec_backfill_batch=8,
+    )
+    # 16 wm Defaults exakt
+    assert cfg.wm == WmConfig(
+        enabled=False, pin_max_score=10, pin_decay_per_turn=1, min_serve_score=3,
+        match_threshold=0.5, max_seed_queries=5, budget_tokens=300, max_items=8,
+        enter_score=4, keep_score=1, max_snippet_chars=240, hint_max_keywords=8,
+        hint_keyword_min_len=2, hint_keyword_max_len=40, recall_budget_s=2.0,
+        recall_limit=8,
+    )
+
+
+def test_load_config_missing_file_returns_defaults(tmp_path):
+    cfg = load_config(tmp_path)
+    assert cfg.path == tmp_path / "memrack" / "config.json"
+    assert cfg.warnings == []
+    assert cfg.ltm.enabled_backends == ("base-db",)
+
+
+def test_save_config_roundtrip(tmp_path):
+    cfg = default_config()
+    cfg.ltm.search_top_k = 16
+    cfg.unknown["ltm.foo"] = "bar"
+    save_config(tmp_path, cfg)
+    back = load_config(tmp_path)
+    assert back.ltm.search_top_k == 16
+    assert back.unknown.get("ltm.foo") == "bar"
+
+
+def test_config_file_is_0600_and_json_parses(tmp_path):
+    save_config(tmp_path, default_config())
+    p = tmp_path / "memrack" / "config.json"
+    assert p.stat().st_mode & 0o777 == 0o600
+    raw = p.read_text(encoding="utf-8")
+    assert raw.endswith("\n")  # abschließender Newline
+    data = json.loads(raw)
+    assert list(data)[:4] == ["schema", "log_level", "ltm", "wm"]  # Reihenfolge
+
+
+def test_load_coerces_string_bool_int_float_and_list(tmp_path):
+    _write_cfg(tmp_path, {
+        "schema": 1,
+        "ltm": {"auto_enable": "true", "search_top_k": "12",
+                "fanout_timeout_s": "0.7", "enabled_backends": "base-db,wiki"},
+    })
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.auto_enable is True
+    assert cfg.ltm.search_top_k == 12
+    assert cfg.ltm.fanout_timeout_s == 0.7
+    assert cfg.ltm.enabled_backends == ("base-db", "wiki")
+
+
+def test_invalid_value_falls_back_to_default_with_warning(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "ltm": {"search_top_k": "abc"}})
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.search_top_k == 8  # Default
+    assert any("search_top_k" in w for w in cfg.warnings)
+
+
+def test_ranges_clamped_with_warning(tmp_path):
+    _write_cfg(tmp_path, {
+        "schema": 1,
+        "ltm": {"search_top_k": 999, "fanout_timeout_s": 0},
+        "wm": {"match_threshold": 2},
+    })
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.search_top_k == 32
+    assert cfg.ltm.fanout_timeout_s == 5.0
+    assert cfg.wm.match_threshold == 1.0
+    assert cfg.warnings
+
+
+def test_enabled_backends_drops_invalid_names_with_warning(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "ltm": {"enabled_backends": ["base-db", "../evil", "OK"]}})
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.enabled_backends == ("base-db",)
+    assert any("enabled_backends" in w for w in cfg.warnings)
+
+
+def test_unknown_keys_preserved_and_reported(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "weird": 1, "ltm": {"foo": "bar"}})
+    cfg = load_config(tmp_path)
+    assert cfg.unknown.get("weird") == 1
+    assert cfg.unknown.get("ltm.foo") == "bar"
+    assert any("unknown config key" in w for w in cfg.warnings)
+    save_config(tmp_path, cfg)  # unverändert zurückschreiben
+    back = load_config(tmp_path)
+    assert back.unknown.get("weird") == 1
+
+
+def test_session_buffer_alias_maps_to_wm_enabled(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "ltm": {"session_buffer": True}})
+    cfg = load_config(tmp_path)
+    assert cfg.wm.enabled is True
+    assert "ltm.session_buffer" not in cfg.unknown  # deprecated Alias, nicht in unknown
+    assert any("session_buffer" in w and "deprecated" in w for w in cfg.warnings)
+
+
+def test_corrupt_json_non_strict_gives_defaults_with_warning(tmp_path):
+    (tmp_path / "memrack").mkdir()
+    (tmp_path / "memrack" / "config.json").write_text("{not json", encoding="utf-8")
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.search_top_k == 8
+    assert any("config unreadable" in w for w in cfg.warnings)
+
+
+def test_corrupt_json_strict_raises(tmp_path):
+    (tmp_path / "memrack").mkdir()
+    (tmp_path / "memrack" / "config.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, strict=True)
+
+
+def test_unknown_schema_version_warns_but_loads(tmp_path):
+    _write_cfg(tmp_path, {"schema": 99, "ltm": {"search_top_k": 4}})
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.search_top_k == 4  # bekannte Felder weiter gelesen
+    assert any("schema" in w for w in cfg.warnings)
+
+
+def test_save_patch_merges_sections_and_keeps_unknown(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "weird": 1, "ltm": {"search_top_k": 4}})
+    cfg = save_patch(tmp_path, {"ltm": {"search_top_k": 12}})
+    assert cfg.ltm.search_top_k == 12
+    assert cfg.unknown.get("weird") == 1  # unknown bleibt erhalten
+
+
+def test_save_patch_flat_ltm_key_routed_into_ltm(tmp_path):
+    cfg = save_patch(tmp_path, {"search_top_k": 12})  # flache Alt-Store-Abkürzung
+    assert cfg.ltm.search_top_k == 12
+
+
+def test_save_patch_invalid_value_raises(tmp_path):
+    with pytest.raises(ConfigError):
+        save_patch(tmp_path, {"ltm": {"search_top_k": "abc"}})
+
+
+def test_log_level_validation(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "log_level": "debug"})
+    assert load_config(tmp_path).log_level == "DEBUG"
+    _write_cfg(tmp_path, {"schema": 1, "log_level": "LOUD"})
+    cfg = load_config(tmp_path)
+    assert cfg.log_level == "INFO"
+    assert any("log_level" in w for w in cfg.warnings)
+
+
+def test_known_keys_matches_dataclass_fields():
+    kk = known_keys()
+    assert kk["top"] == ("schema", "log_level")
+    assert kk["ltm"] == tuple(f.name for f in dataclasses.fields(LtmConfig))
+    assert kk["wm"] == tuple(f.name for f in dataclasses.fields(WmConfig))
