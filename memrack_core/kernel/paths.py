@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -123,6 +124,127 @@ def assert_scope_contained(paths: ScopePaths) -> None:
                 raise PathLawError(f"cannot resolve {current}: {exc}") from exc
             if resolved != root and root not in resolved.parents:
                 raise PathEscapeError(f"path {resolved} escapes home {root}")
+
+
+def _scope_dir_open_error(name: str, exc: OSError) -> PathLawError:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        return PathEscapeError(
+            f"symlinked or non-directory scope path component not allowed: {name!r}"
+        )
+    return PathLawError(f"cannot open scope path component {name!r}: {exc}")
+
+
+def _open_scope_subdir(
+    parent_fd: int, name: str, *, create: bool, mode: int = 0o700, enforce: bool
+) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if create:
+        try:
+            os.mkdir(name, mode, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise PathLawError(f"cannot create scope dir {name!r}: {exc}") from exc
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        raise _scope_dir_open_error(name, exc) from exc
+    if enforce:
+        try:
+            os.fchmod(fd, mode)
+        except OSError as exc:
+            _LOG.warning("memrack chmod failed for %s: %s", name, exc)
+    return fd
+
+
+_SCOPE_FILE_ENTRIES: tuple[str, ...] = (
+    "memrack.db",
+    "memrack.db-wal",
+    "memrack.db-shm",
+    "memrack.db-journal",
+)
+
+
+def _check_scope_entries_fd(store_fd: int) -> None:
+    for name in _SCOPE_FILE_ENTRIES:
+        try:
+            st = os.stat(name, dir_fd=store_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PathLawError(f"cannot stat scope entry {name!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise PathEscapeError(
+                f"symlinked scope path component not allowed: {name}"
+            )
+
+
+def open_scope_dirs(paths: ScopePaths) -> int:
+    """Race-safe create/open of the scope ring; returns the store dir fd.
+
+    Every path component is opened via dir_fd with O_DIRECTORY|O_NOFOLLOW,
+    so a component swapped for a symlink before we open it is rejected
+    without creating anything outside the home. The returned fd pins the
+    validated store directory inode for the caller's subsequent open/connect.
+    """
+    root = paths.home.expanduser().resolve()
+    ensure_dir(root)
+    home_fd = -1
+    try:
+        home_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _scope_dir_open_error(str(root), exc) from exc
+    try:
+        plugin_fd = _open_scope_subdir(
+            home_fd, "plugin-data", create=True, mode=0o700, enforce=False
+        )
+        try:
+            store_fd = _open_scope_subdir(
+                plugin_fd, "memrack", create=True, mode=0o700, enforce=True
+            )
+        finally:
+            os.close(plugin_fd)
+        try:
+            cache_fd = _open_scope_subdir(
+                store_fd, "cache", create=True, mode=0o700, enforce=True
+            )
+            try:
+                tmp_fd = _open_scope_subdir(
+                    cache_fd, "tmp", create=True, mode=0o700, enforce=True
+                )
+                os.close(tmp_fd)
+            finally:
+                os.close(cache_fd)
+            removed_fd = _open_scope_subdir(
+                store_fd, "removed-cards", create=True, mode=0o700, enforce=True
+            )
+            os.close(removed_fd)
+            _check_scope_entries_fd(store_fd)
+        except BaseException:
+            os.close(store_fd)
+            raise
+        return store_fd
+    finally:
+        os.close(home_fd)
+
+
+def assert_store_fd_current(store_fd: int, paths: ScopePaths) -> None:
+    """Verify the pinned store dir fd still IS the directory at paths.store_dir."""
+    fd_st = os.fstat(store_fd)
+    try:
+        path_st = os.stat(paths.store_dir, follow_symlinks=False)
+    except FileNotFoundError as exc:
+        raise PathLawError(f"scope store dir vanished: {paths.store_dir}") from exc
+    except OSError as exc:
+        raise PathLawError(f"cannot stat scope store dir: {exc}") from exc
+    if stat.S_ISLNK(path_st.st_mode) or not stat.S_ISDIR(path_st.st_mode):
+        raise PathEscapeError(
+            f"scope store path replaced by non-directory: {paths.store_dir}"
+        )
+    if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+        raise PathEscapeError(
+            f"scope store directory changed during open: {paths.store_dir}"
+        )
 
 
 def default_hermes_home() -> Path:

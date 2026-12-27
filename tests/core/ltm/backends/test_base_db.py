@@ -839,14 +839,11 @@ def test_mirror_remove_ambiguous_exact_target_deletes_nothing(backend):
     finally:
         conn.close()
     out = backend.on_memory_write("remove", "memory", "dual entry content", session_id="S1")
-    assert out["status"] == "ambiguous"
+    # the unowned explicit row sharing the target string is never a candidate
+    assert out["status"] == "removed"
     assert out["match"] == "exact"
-    assert out["removed"] == 0
-    assert len(out["candidates"]) == 2
-    for candidate in out["candidates"]:
-        got = backend.get(candidate["target"])
-        assert got is not None and got["content"] == candidate["snippet"][:80]
-    assert _raw_contents(backend.db_path) == ["dual entry content", "explicit colliding content"]
+    assert out["removed"] == 1
+    assert _raw_contents(backend.db_path) == ["explicit colliding content"]
 
 
 def test_mirror_remove_substring_is_scoped_to_source(backend):
@@ -872,11 +869,18 @@ def test_mirror_remove_respects_global_content_dedupe(backend):
     dup = backend.on_memory_write("add", "memory", "shared content dedupe", session_id="S1")
     assert dup["status"] == "duplicate"
     assert dup["target"].startswith("builtin:profile#")
+    # removing memory drops only memory's ownership; profile still owns the fact
     out = backend.on_memory_write("remove", "memory", "shared content dedupe", session_id="S1")
-    assert out["status"] == "not_found" and out["removed"] == 0
+    assert out["status"] == "removed" and out["removed"] == 1
+    assert _raw_contents(backend.db_path) == ["shared content dedupe"]
     assert [h["content"] for h in backend.search("shared content", "fts", 8)] == [
         "shared content dedupe"
     ]
+    out_profile = backend.on_memory_write(
+        "remove", "profile", "shared content dedupe", session_id="S1"
+    )
+    assert out_profile["status"] == "removed" and out_profile["removed"] == 1
+    assert _raw_contents(backend.db_path) == []
 
 
 def test_mirror_remove_finds_legacy_entry_target(backend):
@@ -960,8 +964,10 @@ def test_pointer_target_disambiguation_avoids_location_collision(backend):
     hits = backend.search("Second", "pointers", 8)
     assert len(hits) == 1
     hit = hits[0]
-    assert hit["target"].startswith(f"pointer:{location}#")
+    assert hit["target"] != f"pointer:{location}"
     assert backend.get(hit["target"])["content"] == f"Second -> {location}"
+    third = backend.search("Third", "pointers", 8)[0]
+    assert backend.get(third["target"])["content"] == f"Third -> {location}#2"
 
 
 def test_pointer_location_with_hash_digits_roundtrips(backend):
@@ -1377,3 +1383,457 @@ def test_shutdown_waits_for_inflight_operation(tmp_path, monkeypatch, op_name):
     assert b._db is None
     with pytest.raises(RuntimeError):
         b.write("explicit", "after shutdown")
+
+
+# ── review r2 regressions: COMMIT failure rollback ────────────────────────────
+
+
+def _deny_commit_authorizer(conn):
+    def _auth(action, arg1, _arg2, _dbname, _source):
+        if action == sqlite3.SQLITE_TRANSACTION and arg1 == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(_auth)
+    return _auth
+
+
+def test_commit_failure_rolls_back_and_preserves_exception(backend):
+    healthy = backend.write("explicit", "already healthy fact")
+    assert healthy["status"] == "stored"
+    _deny_commit_authorizer(backend._db)
+    with pytest.raises(sqlite3.DatabaseError):
+        backend.write("explicit", "rejected at commit", target_hint="custom:rejected")
+    assert backend._db.in_transaction is False
+    assert backend.get("custom:rejected") is None
+    assert backend.search("rejected at commit", "fts", 8) == []
+    assert backend.search("healthy", "fts", 8)[0]["content"] == "already healthy fact"
+    # the connection is usable again (authorizer cleared, no dangling transaction)
+    backend._db.set_authorizer(None)
+    after = backend.write("explicit", "after commit failure")
+    assert after["status"] == "stored"
+    assert backend.get(after["target"])["content"] == "after commit failure"
+    assert _raw_contents(backend.db_path) == [
+        "already healthy fact",
+        "after commit failure",
+    ]
+
+
+@pytest.mark.parametrize("action", ["patch", "replace"])
+def test_mirror_commit_failure_rolls_back_previous_and_new(backend, action):
+    backend.on_memory_write("add", "memory", "old durable text", session_id="S1")
+    _deny_commit_authorizer(backend._db)
+    with pytest.raises(sqlite3.DatabaseError):
+        backend.on_memory_write(
+            action, "memory", "new durable text",
+            metadata={"previous_content": "old durable text"}, session_id="S1",
+        )
+    backend._db.set_authorizer(None)
+    assert backend._db.in_transaction is False
+    assert _raw_contents(backend.db_path) == ["old durable text"]
+    assert [h["content"] for h in backend.search("durable", "fts", 8)] == [
+        "old durable text"
+    ]
+
+
+def test_real_busy_at_commit_rolls_back_and_recovers(tmp_path):
+    b = BaseDbBackend()
+    b.initialize(session_id="S1", hermes_home=str(tmp_path))
+    reader = None
+    try:
+        b._db.execute("PRAGMA journal_mode=DELETE")
+        b._db.execute("PRAGMA busy_timeout=50")
+        reader = sqlite3.connect(str(b.db_path), isolation_level=None)
+        reader.execute("BEGIN")
+        reader.execute("SELECT content FROM facts").fetchall()  # SHARED lock
+        with pytest.raises(sqlite3.OperationalError):
+            b.write("explicit", "blocked at commit")
+        assert b._db.in_transaction is False
+        reader.execute("COMMIT")
+        reader.close()
+        reader = None
+        assert b.search("blocked at commit", "fts", 8) == []
+        assert b.write("explicit", "recovered write")["status"] == "stored"
+        assert _raw_contents(b.db_path) == ["recovered write"]
+    finally:
+        if reader is not None:
+            reader.close()
+        b.shutdown()
+
+
+# ── review r2 regressions: mirror remove ownership ────────────────────────────
+
+
+def test_mirror_remove_never_deletes_explicit_fact_with_chosen_hint(backend):
+    needle = "mirror text that never existed"
+    hint = "builtin:memory#" + hashlib.sha256(needle.encode("utf-8")).hexdigest()[:8]
+    x = backend.write("explicit", "unrelated explicit fact", target_hint=hint)
+    assert x["status"] == "stored"
+    assert x["target"] == hint
+    out = backend.on_memory_write("remove", "memory", needle, session_id="S1")
+    assert out["status"] == "not_found"
+    assert out["removed"] == 0
+    assert backend.get(hint)["content"] == "unrelated explicit fact"
+    assert [h["content"] for h in backend.search("unrelated explicit", "fts", 8)] == [
+        "unrelated explicit fact"
+    ]
+
+
+def test_mirror_remove_substring_never_deletes_explicit_fact_with_chosen_hint(backend):
+    needle = "needle text missing from mirror"
+    hint = "builtin:memory#" + hashlib.sha256(needle.encode("utf-8")).hexdigest()[:8]
+    x = backend.write(
+        "explicit", f"explicit holder of {needle} inside", target_hint=hint
+    )
+    assert x["target"] == hint
+    out = backend.on_memory_write("remove", "memory", needle, session_id="S1")
+    assert out["status"] == "not_found"
+    assert out["removed"] == 0
+    assert backend.get(hint)["content"] == f"explicit holder of {needle} inside"
+
+
+def test_mirror_remove_never_deletes_legacy_collision_row(backend):
+    needle = "legacy mirror target collision"
+    fake_target = "builtin:memory#" + hashlib.sha256(needle.encode("utf-8")).hexdigest()[:8]
+    content = "unrelated legacy explicit content"
+    conn = sqlite3.connect(str(backend.db_path))
+    try:
+        cur = conn.execute(
+            "INSERT INTO facts(ts, kind, content, target, source, session_id, hash, hits, meta)"
+            " VALUES(?,?,?,?,?,?,?,0,?)",
+            (
+                utc_now_iso(), "explicit", content, fake_target, "write", "S1",
+                hashlib.sha256(content.encode("utf-8")).hexdigest(), "{}",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO facts_fts(rowid, content) VALUES(?, ?)", (cur.lastrowid, content)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    out = backend.on_memory_write("remove", "memory", needle, session_id="S1")
+    assert out["status"] == "not_found"
+    assert _raw_contents(backend.db_path) == [content]
+    assert backend.get(fake_target)["content"] == content
+
+
+# ── review r2 regressions: global dedupe keeps every owner ────────────────────
+
+
+def test_mirror_duplicate_tracks_both_source_owners(backend):
+    first = backend.on_memory_write("add", "profile", "shared owner content", session_id="S1")
+    second = backend.on_memory_write("add", "memory", "shared owner content", session_id="S1")
+    assert first["status"] == "stored"
+    assert second["status"] == "duplicate"
+    assert second["target"] == first["target"]
+    removed_profile = backend.on_memory_write(
+        "remove", "profile", "shared owner content", session_id="S1"
+    )
+    assert removed_profile["status"] == "removed"
+    assert removed_profile["removed"] == 1
+    assert [h["content"] for h in backend.search("shared owner", "fts", 8)] == [
+        "shared owner content"
+    ]
+    assert _raw_contents(backend.db_path) == ["shared owner content"]
+    removed_memory = backend.on_memory_write(
+        "remove", "memory", "shared owner content", session_id="S1"
+    )
+    assert removed_memory["status"] == "removed"
+    assert _raw_contents(backend.db_path) == []
+    assert backend.search("shared owner", "fts", 8) == []
+
+
+@pytest.mark.parametrize("action", ["patch", "replace"])
+def test_mirror_patch_to_text_owned_elsewhere_keeps_replacement(backend, action):
+    backend.on_memory_write("add", "memory", "the user drinks tea", session_id="S1")
+    backend.on_memory_write("add", "profile", "the user drinks coffee", session_id="S1")
+    out = backend.on_memory_write(
+        action, "memory", "the user drinks coffee",
+        metadata={"previous_content": "the user drinks tea"}, session_id="S1",
+    )
+    assert out["status"] == "duplicate"
+    removed_profile = backend.on_memory_write(
+        "remove", "profile", "the user drinks coffee", session_id="S1"
+    )
+    assert removed_profile["status"] == "removed" and removed_profile["removed"] == 1
+    hits = backend.search("drinks coffee", "fts", 8)
+    assert [h["content"] for h in hits] == ["the user drinks coffee"]
+    assert backend.get(hits[0]["target"])["content"] == "the user drinks coffee"
+    removed_memory = backend.on_memory_write(
+        "remove", "memory", "the user drinks coffee", session_id="S1"
+    )
+    assert removed_memory["status"] == "removed"
+    assert _raw_contents(backend.db_path) == []
+
+
+def test_mirror_duplicate_of_explicit_fact_keeps_explicit_owner(backend):
+    explicit = backend.write("explicit", "shared explicit mirror text")
+    dup = backend.on_memory_write(
+        "add", "memory", "shared explicit mirror text", session_id="S1"
+    )
+    assert dup["status"] == "duplicate"
+    assert dup["target"] == explicit["target"]
+    out = backend.on_memory_write(
+        "remove", "memory", "shared explicit mirror text", session_id="S1"
+    )
+    assert out["status"] == "removed" and out["removed"] == 1
+    assert backend.get(explicit["target"])["content"] == "shared explicit mirror text"
+    assert _raw_contents(backend.db_path) == ["shared explicit mirror text"]
+
+
+def test_legacy_owner_migration_is_idempotent(tmp_path):
+    home = str(tmp_path)
+    first = BaseDbBackend()
+    first.initialize(session_id="S1", hermes_home=home)
+    content = "legacy migrated mirror entry"
+    target = "builtin:memory#" + hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
+    conn = sqlite3.connect(str(first.db_path))
+    try:
+        cur = conn.execute(
+            "INSERT INTO facts(ts, kind, content, target, source, session_id, hash, hits, meta)"
+            " VALUES(?,?,?,?,?,?,?,0,?)",
+            (
+                utc_now_iso(), "explicit", content, target, "write", "S1",
+                hashlib.sha256(content.encode("utf-8")).hexdigest(), "{}",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO facts_fts(rowid, content) VALUES(?, ?)", (cur.lastrowid, content)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    first.shutdown()
+
+    for _ in range(2):
+        check = BaseDbBackend()
+        check.initialize(session_id="S2", hermes_home=home)
+        try:
+            assert check._db.execute(
+                "SELECT owner FROM fact_owners ORDER BY owner"
+            ).fetchall() == [("builtin:memory",)]
+        finally:
+            check.shutdown()
+
+    reopened = BaseDbBackend()
+    reopened.initialize(session_id="S2", hermes_home=home)
+    try:
+        out = reopened.on_memory_write("remove", "memory", content, session_id="S2")
+        assert out["status"] == "removed" and out["removed"] == 1
+        assert _raw_contents(reopened.db_path) == []
+    finally:
+        reopened.shutdown()
+
+
+# ── review r2 regressions: exact source identity ──────────────────────────────
+
+
+def test_mirror_remove_respects_exact_source_with_hash_delimiter(backend):
+    archive = backend.on_memory_write(
+        "add", "memory#archive", "archive only text", session_id="S1"
+    )
+    assert archive["status"] == "stored"
+    out = backend.on_memory_write("remove", "memory", "archive only text", session_id="S1")
+    assert out["status"] == "not_found"
+    assert out["removed"] == 0
+    assert _raw_contents(backend.db_path) == ["archive only text"]
+    assert [h["content"] for h in backend.search("archive only", "fts", 8)] == [
+        "archive only text"
+    ]
+
+
+def test_mirror_remove_archive_does_not_touch_plain_memory(backend):
+    plain = backend.on_memory_write("add", "memory", "plain memory text", session_id="S1")
+    archive = backend.on_memory_write(
+        "add", "memory#archive", "archive mirror text", session_id="S1"
+    )
+    assert plain["status"] == "stored" and archive["status"] == "stored"
+    out = backend.on_memory_write(
+        "remove", "memory#archive", "archive mirror text", session_id="S1"
+    )
+    assert out["status"] == "removed" and out["removed"] == 1
+    assert _raw_contents(backend.db_path) == ["plain memory text"]
+
+
+# ── review r2 regressions: stable pointer targets ─────────────────────────────
+
+
+def test_pointer_targets_stay_stable_after_future_inserts(backend):
+    backend.write_pointer("first", "loc")
+    backend.write_pointer("second", "loc")
+    first_hit = backend.search("first", "pointers", 10)[0]
+    special_target = first_hit["target"]
+    second_target = backend.search("second", "pointers", 10)[0]["target"]
+    assert special_target != second_target
+    backend.write_pointer("third", "loc#1")
+    third_hit = backend.search("third", "pointers", 10)[0]
+    assert third_hit["target"] != special_target
+    assert backend.get(special_target)["content"] == "first -> loc"
+    assert backend.get(second_target)["content"] == "second -> loc"
+    assert backend.get(third_hit["target"])["content"] == "third -> loc#1"
+    # legacy target emitted by the previous target scheme still resolves to first
+    legacy = backend.get("pointer:loc#1")
+    assert legacy is not None and legacy["content"] == "first -> loc"
+
+
+def test_pointer_targets_survive_reopen_and_reserved_locations(tmp_path):
+    home = str(tmp_path)
+    b = BaseDbBackend()
+    b.initialize(session_id="S1", hermes_home=home)
+    try:
+        b.write_pointer("first", "loc")
+        b.write_pointer("second", "loc")
+        targets = {
+            h["content"]: h["target"]
+            for h in b.search("loc", "pointers", 10)
+        }
+    finally:
+        b.shutdown()
+    reopened = BaseDbBackend()
+    reopened.initialize(session_id="S2", hermes_home=home)
+    try:
+        for content, target in targets.items():
+            assert reopened.get(target)["content"] == content
+        reopened.write_pointer("hash-loc", "loc#2")
+        assert reopened.get(targets["first -> loc"])["content"] == "first -> loc"
+        assert reopened.get(targets["second -> loc"])["content"] == "second -> loc"
+    finally:
+        reopened.shutdown()
+
+
+def test_pointer_reserved_location_does_not_misroute_canonical_target(backend):
+    backend.write_pointer("alpha", "loc")
+    beta = backend.write_pointer("beta", "#1")
+    assert beta is None  # write_pointer returns None by contract
+    hits = {h["content"]: h["target"] for h in backend.search("beta", "pointers", 10)}
+    beta_target = hits["beta -> #1"]
+    assert beta_target != "pointer:#1"
+    assert backend.get(beta_target)["content"] == "beta -> #1"
+    assert backend.get("pointer:loc")["content"] == "alpha -> loc"
+
+
+def test_legacy_pointer_disambiguated_target_resolves_by_id(backend):
+    backend.write_pointer("first", "loc")
+    backend.write_pointer("second", "loc")
+    legacy = backend.get("pointer:loc#2")
+    assert legacy is not None and legacy["content"] == "second -> loc"
+
+
+# ── review r2 regressions: read-your-write with FTS syntax ────────────────────
+
+
+def test_fts_syntax_content_is_read_your_write_even_with_other_matches(backend):
+    first = backend.write("explicit", "content:alpha NOT beta")
+    backend.write("explicit", "alpha")
+    hits = backend.search("content:alpha NOT beta", "fts", 20)
+    contents = [h["content"] for h in hits]
+    assert contents[0] == "content:alpha NOT beta"
+    assert "alpha" in contents
+    assert backend.get(first["target"])["content"] == "content:alpha NOT beta"
+    limited = backend.search("content:alpha NOT beta", "fts", 1)
+    assert [h["content"] for h in limited] == ["content:alpha NOT beta"]
+
+
+@pytest.mark.parametrize(
+    "content, other",
+    [
+        ("alpha OR beta", "beta"),
+        ("alpha AND beta", "alpha"),
+        ('"quoted phrase"', "quoted phrase"),
+        ("prefix*", "prefix word"),
+        ("content:gamma", "gamma"),
+        ("near(alpha beta, 2)", "alpha beta"),
+        ("日本語 OR 中文", "日本語"),
+        ("time 10:30 NOT beta", "10:30"),
+    ],
+)
+def test_syntax_looking_fact_is_always_searchable_by_own_content(backend, content, other):
+    out = backend.write("explicit", content)
+    backend.write("explicit", other)
+    hits = backend.search(content, "fts", 20)
+    contents = [h["content"] for h in hits]
+    assert content in contents
+    assert contents[0] == content
+    assert backend.get(out["target"])["content"] == content
+    assert [h["content"] for h in backend.search(content, "fts", 1)] == [content]
+
+
+# ── review r2 regressions: scope containment TOCTOU ───────────────────────────
+
+
+def test_initialize_detects_store_dir_swap_before_connect(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    outside = tmp_path / "outside"
+    home.mkdir()
+    outside.mkdir()
+    store = home / "plugin-data" / "memrack"
+    backup = home / "plugin-data" / "memrack-swapped"
+    real_connect = sqlite3.connect
+
+    def _swapping_connect(*args, **kwargs):
+        if store.is_dir() and not store.is_symlink() and not backup.exists():
+            store.rename(backup)
+            store.symlink_to(outside, target_is_directory=True)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(base_db_module.sqlite3, "connect", _swapping_connect)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    assert list(outside.iterdir()) == []
+    assert not (outside / "memrack.db").exists()
+
+
+def test_initialize_rejects_store_dir_swapped_after_validation(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    outside = tmp_path / "outside"
+    (home / "plugin-data" / "memrack").mkdir(parents=True)
+    outside.mkdir()
+    real_assert = base_db_module.assert_scope_contained
+    store = home / "plugin-data" / "memrack"
+    backup = home / "plugin-data" / "memrack-swapped"
+
+    def _swap_then_assert(paths):
+        real_assert(paths)
+        if store.is_dir() and not store.is_symlink() and not backup.exists():
+            store.rename(backup)
+            store.symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(base_db_module, "assert_scope_contained", _swap_then_assert)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    assert list(outside.iterdir()) == []
+
+
+# ── review r2 regressions: invalid input contract ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad_tags", [3, "abc", [3], ["ok", 1], {"a": 1}, ("a",), True]
+)
+def test_write_rejects_invalid_tags(backend, bad_tags):
+    with pytest.raises(ValueError):
+        backend.write("explicit", "tag validation fact", tags=bad_tags)
+    assert backend.search("tag validation", "fts", 8) == []
+
+
+def test_search_rejects_none_query(backend):
+    for mode in ("fts", "pointers"):
+        with pytest.raises(ValueError):
+            backend.search(None, mode, 5)
+
+
+def test_huge_numeric_limits_raise_value_error(backend):
+    with pytest.raises(ValueError):
+        backend.search("alpha", "fts", 10**30)
+    with pytest.raises(ValueError):
+        backend.search("alpha", "pointers", 2**64)
+    with pytest.raises(ValueError):
+        backend.get("base-db:" + "9" * 40)
+    with pytest.raises(ValueError):
+        backend.get("pointer:#" + "9" * 40)
+    assert backend.touch([10**40]) == 0
