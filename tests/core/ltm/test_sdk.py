@@ -138,7 +138,18 @@ def test_no_legacy_writeable_flag_or_export():
 def test_ltm_package_export_surface():
     import memrack_core.ltm as ltm
 
-    assert ltm.__all__ == ["capabilities", "cards", "conformance", "docking", "registry", "sdk"]
+    assert ltm.__all__ == [
+        "capabilities",
+        "cards",
+        "conformance",
+        "docking",
+        "executor",
+        "rack",
+        "registry",
+        "rrf",
+        "sdk",
+        "search_flow",
+    ]
     assert ltm.sdk is sdk
     for name in ltm.__all__:
         assert getattr(ltm, name) is not None
