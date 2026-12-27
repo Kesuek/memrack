@@ -8,17 +8,21 @@ see docs/schema-base-db.md.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 
 from memrack_core.kernel.contracts import WRITE_KINDS, utc_now_iso
 from memrack_core.kernel.log import get_logger
 from memrack_core.kernel.paths import (
+    PathEscapeError,
     PathLawError,
     assert_scope_contained,
     assert_store_fd_current,
@@ -38,39 +42,67 @@ _OWNER_HASH_SUFFIX_RE = re.compile(r"^[0-9a-f]{8}$")
 _POINTER_CANONICAL_RE = re.compile(r"^#(\d+)$")
 _LEGACY_POINTER_RE = re.compile(r"^(.+)#(\d+)$")
 _MAX_SQLITE_INT = 2**63 - 1
+_LOCK_NAME = ".memrack.lock"
+_REQUIRED_COLUMNS = {
+    "facts": (
+        "id", "content", "target", "source", "ts", "kind",
+        "session_id", "hash", "hits", "meta",
+    ),
+    "pointers": ("id", "subject", "location", "kind", "ts", "checked"),
+}
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS facts (
-  id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts      TEXT NOT NULL,
-  kind    TEXT NOT NULL,
-  content TEXT NOT NULL,
-  target  TEXT,
-  source  TEXT NOT NULL,
-  session_id TEXT,
-  hash    TEXT NOT NULL,
-  hits    INTEGER NOT NULL DEFAULT 0,
-  meta    TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS fa_hash ON facts(hash);
-CREATE TABLE IF NOT EXISTS fact_owners (
-  fact_id INTEGER NOT NULL,
-  owner   TEXT NOT NULL,
-  PRIMARY KEY (fact_id, owner)
-);
-CREATE TABLE IF NOT EXISTS pointers (
-  id       INTEGER PRIMARY KEY,
-  subject  TEXT NOT NULL,
-  location TEXT NOT NULL,
-  kind     TEXT,
-  ts       TEXT NOT NULL,
-  checked  TEXT
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
-    content, content='facts', content_rowid='id');
-CREATE VIRTUAL TABLE IF NOT EXISTS pointers_fts USING fts5(
-    subject, location, content='pointers', content_rowid='id');
-"""
+# DDL statements are executed one by one inside an explicit transaction:
+# `executescript()` implicitly commits pending work, which would leave a
+# failed schema initialization partially applied.
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS facts (
+      id      INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts      TEXT NOT NULL,
+      kind    TEXT NOT NULL,
+      content TEXT NOT NULL,
+      target  TEXT,
+      source  TEXT NOT NULL,
+      session_id TEXT,
+      hash    TEXT NOT NULL,
+      hits    INTEGER NOT NULL DEFAULT 0,
+      meta    TEXT
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS fa_hash ON facts(hash)",
+    """
+    CREATE TABLE IF NOT EXISTS fact_owners (
+      fact_id INTEGER NOT NULL,
+      owner   TEXT NOT NULL,
+      PRIMARY KEY (fact_id, owner)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pointers (
+      id       INTEGER PRIMARY KEY,
+      subject  TEXT NOT NULL,
+      location TEXT NOT NULL,
+      kind     TEXT,
+      ts       TEXT NOT NULL,
+      checked  TEXT,
+      target   TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS pointer_aliases (
+      alias      TEXT PRIMARY KEY,
+      pointer_id INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+        content, content='facts', content_rowid='id')
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS pointers_fts USING fts5(
+        subject, location, content='pointers', content_rowid='id')
+    """,
+)
 
 _POINTER_PREFIX = "pointer:"
 _FACT_PREFIX = "base-db:"
@@ -102,14 +134,33 @@ def _safe_match(query, columns) -> str:
     return " OR ".join(quoted)
 
 
+def _discard_connection(db, owner) -> None:
+    """Make a connection whose ROLLBACK failed unusable.
+
+    A failed ROLLBACK leaves the failed row readable inside the open
+    transaction. Closing the connection rolls it back at the C level
+    (bypassing the JS authorizer as tested on CPython) and makes every later
+    use raise; the owner forgets the connection so no backend method can
+    ever read through it again.
+    """
+    if owner is not None and getattr(owner, "_db", None) is db:
+        owner._db = None
+        owner._poisoned = True
+    try:
+        db.close()
+    except sqlite3.Error as exc:
+        _LOG.error("base-db failed to close poisoned connection: %s", exc)
+
+
 @contextmanager
-def _transaction(db):
+def _transaction(db, owner=None):
     """Explicit write transaction: commit on exit; any failure rolls back.
 
     COMMIT runs inside the try: a failed COMMIT (authorizer deny, SQLITE_BUSY,
     I/O error) still triggers ROLLBACK, so the connection never stays in an
     open transaction and reads never see a failed row. The original exception
-    is preserved even if ROLLBACK itself fails.
+    is preserved. If ROLLBACK itself fails too, the connection is discarded
+    (poisoned) so the failed row cannot be read through it.
     """
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -121,7 +172,10 @@ def _transaction(db):
             try:
                 db.execute("ROLLBACK")
             except sqlite3.Error:
-                _LOG.error("base-db rollback failed after write error")
+                _LOG.error(
+                    "base-db rollback failed after write error — discarding connection"
+                )
+                _discard_connection(db, owner)
         raise
 
 
@@ -222,25 +276,294 @@ def _legacy_owners(target, content, source) -> set[str]:
     """Conservative owner set for a row written before `fact_owners` existed.
 
     The old schema cannot tell every mirror row from an explicit one:
-    - the first writer generation sent mirrors through the ordinary write path
-      (`source='write'`, arbitrary `target_hint`) so a `write`-sourced row with
-      a content-derived `builtin:<src>#<hash8>` target is ambiguous;
-    - the second recorded mirrors as `source='builtin:<src>'`, while explicit
-      facts kept `source='write'` and any target hint.
-    Policy: preserve explicit data conservatively and never invent exclusive
-    mirror ownership. A non-`write` source is the exact mirror identity the old
-    mirror writer recorded (that owner only). A `source='write'` row always
-    keeps `write`, so no mirror operation can delete it; when its target is the
-    exact content-derived mirror target the mirror claim `<src>` is recorded
-    alongside, and a mirror remove retracts only its own claim.
+    - generation 1 sent mirrors through the ordinary write path
+      (`source='write'`, content-derived `builtin:<src>#<hash8>` target, but
+      arbitrary hints were accepted too);
+    - generation 2 recorded mirrors as `source='builtin:<src>'`, while
+      explicit facts kept `source='write'`.
+    It also recorded only the FIRST writer: a later explicit duplicate kept
+    the mirror `source` (and the duplicate write never added an owner). Any
+    historical row may therefore carry an unrecorded explicit claim.
+
+    Policy: every legacy row keeps the explicit `write` owner, so a mirror
+    remove can never delete historical data. A non-`write` source is preserved
+    byte-for-byte as an owner (no `.strip()`: `builtin:memory ` is a distinct
+    source from `builtin:memory`), and a `write`-sourced row whose target is
+    the exact content-derived mirror target also records that mirror claim so
+    a mirror remove retracts only its own claim. The row itself stays behind.
     """
-    src = source.strip() if isinstance(source, str) else ""
-    if src and src != _EXPLICIT_OWNER:
-        return {src}
+    owners = {_EXPLICIT_OWNER}
+    if isinstance(source, str) and source and source != _EXPLICIT_OWNER:
+        # Exact source identity: whitespace is part of the old writer's key.
+        owners.add(source)
+        return owners
     mirror = _legacy_mirror_owner(target, content)
     if mirror is not None:
-        return {_EXPLICIT_OWNER, mirror}
-    return {_EXPLICIT_OWNER}
+        owners.add(mirror)
+    return owners
+
+
+def _table_columns(db: sqlite3.Connection, table: str) -> list[str] | None:
+    rows = db.execute(f"PRAGMA table_info({table})").fetchall()
+    if not rows:
+        return None
+    return [r[1] for r in rows]
+
+
+def _validate_existing_schema(db: sqlite3.Connection) -> None:
+    """Fail before DDL when an existing store has an incomplete table.
+
+    The predecessor probe leaves an invalid `facts` table with only `id,hash`;
+    creating the other schema objects first used to mutate that DB permanently
+    before the migration's missing-column error. Validate up front instead.
+    """
+    for table, required in _REQUIRED_COLUMNS.items():
+        cols = _table_columns(db, table)
+        if cols is None:
+            continue
+        missing = [c for c in required if c not in cols]
+        if missing:
+            prefix = "f." if table == "facts" else f"{table}."
+            raise sqlite3.OperationalError(f"no such column: {prefix}{missing[0]}")
+
+
+def _legacy_c0_pointer_target(row_id, location, rows) -> str:
+    count = sum(1 for r in rows if r[2] == location)
+    if count <= 1:
+        return f"{_POINTER_PREFIX}{location}"
+    candidate = f"{_POINTER_PREFIX}{location}#{row_id}"
+    locations = {r[2] for r in rows}
+    while candidate[len(_POINTER_PREFIX):] in locations:
+        candidate = f"{candidate}#{row_id}"
+    return candidate
+
+
+def _legacy_c0_pointer_get(rows, target):
+    if not target.startswith(_POINTER_PREFIX):
+        return None
+    rest = target[len(_POINTER_PREFIX):]
+    for row_id, _subject, location in rows:
+        if location == rest:
+            return row_id
+    for row_id, _subject, location in rows:
+        if _legacy_c0_pointer_target(row_id, location, rows) == target:
+            return row_id
+    return None
+
+
+def _legacy_v2_pointer_target(row_id, location, rows) -> str:
+    canonical = f"{_POINTER_PREFIX}#{row_id}"
+    if (
+        isinstance(location, str)
+        and location
+        and _POINTER_CANONICAL_RE.match(location) is None
+        and _LEGACY_POINTER_RE.match(location) is None
+    ):
+        first = min((r[0] for r in rows if r[2] == location), default=None)
+        if first == row_id:
+            return f"{_POINTER_PREFIX}{location}"
+    return canonical
+
+
+def _legacy_v2_pointer_get(rows, target):
+    if not target.startswith(_POINTER_PREFIX):
+        return None
+    rest = target[len(_POINTER_PREFIX):]
+    by_id = {r[0]: r for r in rows}
+    candidates = {}
+    canonical = _POINTER_CANONICAL_RE.match(rest)
+    if canonical is not None:
+        pid = int(canonical.group(1))
+        if pid <= _MAX_SQLITE_INT and pid in by_id:
+            candidates[pid] = by_id[pid]
+    else:
+        split = _LEGACY_POINTER_RE.match(rest)
+        if split is not None:
+            owner_location, pid_text = split.group(1), split.group(2)
+            if len(pid_text) <= 19 and int(pid_text) <= _MAX_SQLITE_INT:
+                row = by_id.get(int(pid_text))
+                if row is not None and row[2] == owner_location:
+                    candidates[row[0]] = row
+    for row in rows:
+        if row[2] == rest:
+            candidates[row[0]] = row
+    cand = list(candidates.values())
+    if not cand:
+        return None
+    emitters = [
+        r for r in cand if _legacy_v2_pointer_target(r[0], r[2], rows) == target
+    ]
+    if len(emitters) == 1:
+        return emitters[0][0]
+    if not emitters and len(cand) == 1:
+        return cand[0][0]
+    return None
+
+
+def _legacy_pointer_alias_map(rows) -> dict[str, int]:
+    """All historical pointer targets -> row id, conflicts marked -1.
+
+    Both predecessor alias schemes are considered because a store may have
+    been created by the old c0d518 writer or by the later canonical-#id writer.
+    A target that maps to two different rows under the two schemes is
+    irrecoverably ambiguous and maps to -1 (fail closed).
+    """
+    if not rows:
+        return {}
+    aliases = set()
+    for row_id, _subject, location in rows:
+        aliases.add(f"{_POINTER_PREFIX}{location}")
+        aliases.add(_legacy_c0_pointer_target(row_id, location, rows))
+        aliases.add(_legacy_v2_pointer_target(row_id, location, rows))
+    result: dict[str, int] = {}
+    for alias in aliases:
+        winners = set()
+        for winner in (
+            _legacy_c0_pointer_get(rows, alias),
+            _legacy_v2_pointer_get(rows, alias),
+        ):
+            if winner is not None:
+                winners.add(winner)
+        if len(winners) > 1:
+            result[alias] = -1
+        elif winners:
+            result[alias] = next(iter(winners))
+    return result
+
+
+def _pointer_target_available(db, row_id: int, target: str) -> bool:
+    if not target.startswith(_POINTER_PREFIX) or len(target) <= len(_POINTER_PREFIX):
+        return False
+    if (
+        db.execute(
+            "SELECT 1 FROM pointers WHERE target=? AND id<>? LIMIT 1",
+            (target, row_id),
+        ).fetchone()
+        is not None
+    ):
+        return False
+    aliases = db.execute(
+        "SELECT pointer_id FROM pointer_aliases WHERE alias=?", (target,)
+    ).fetchall()
+    for (pid,) in aliases:
+        if pid < 0 or pid != row_id:
+            return False
+    rest = target[len(_POINTER_PREFIX):]
+    if (
+        db.execute(
+            "SELECT 1 FROM pointers WHERE location=? AND id<>? LIMIT 1",
+            (rest, row_id),
+        ).fetchone()
+        is not None
+    ):
+        return False
+    canonical = _POINTER_CANONICAL_RE.match(rest)
+    if canonical is not None:
+        pid = int(canonical.group(1))
+        if pid > _MAX_SQLITE_INT or pid != row_id:
+            return False
+    split = _LEGACY_POINTER_RE.match(rest)
+    if split is not None:
+        owner_location, pid_text = split.group(1), split.group(2)
+        if len(pid_text) <= 19 and int(pid_text) <= _MAX_SQLITE_INT:
+            other_id = int(pid_text)
+            if other_id != row_id and db.execute(
+                "SELECT 1 FROM pointers WHERE id=? AND location=? LIMIT 1",
+                (other_id, owner_location),
+            ).fetchone() is not None:
+                return False
+    return True
+
+
+def _allocate_pointer_target(db, row_id: int, location: str, preferred=None) -> str:
+    candidates = []
+    if preferred:
+        candidates.append(preferred)
+    if (
+        isinstance(location, str)
+        and location
+        and _POINTER_CANONICAL_RE.match(location) is None
+        and _LEGACY_POINTER_RE.match(location) is None
+    ):
+        first = db.execute(
+            "SELECT id FROM pointers WHERE location=? ORDER BY id LIMIT 1",
+            (location,),
+        ).fetchone()
+        if first is not None and first[0] == row_id:
+            candidates.append(f"{_POINTER_PREFIX}{location}")
+    base = f"{_POINTER_PREFIX}#{row_id}"
+    candidates.append(base)
+    suffix = 1
+    while True:
+        for candidate in candidates:
+            if _pointer_target_available(db, row_id, candidate):
+                return candidate
+        candidates = [f"{base}~{suffix}"]
+        suffix += 1
+
+
+def _snapshot_regular_fds() -> dict[int, tuple[int, int]]:
+    snapshot: dict[int, tuple[int, int]] = {}
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError as exc:
+        raise PathLawError(f"cannot inspect process file descriptors: {exc}") from exc
+    for name in names:
+        try:
+            fd = int(name)
+            st = os.fstat(fd)
+        except (ValueError, OSError):
+            continue
+        if stat.S_ISREG(st.st_mode):
+            snapshot[fd] = (st.st_dev, st.st_ino)
+    return snapshot
+
+
+def _entry_regular_inode(store_fd: int, name: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(name, dir_fd=store_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _verify_sqlite_fds(
+    before: dict[int, tuple[int, int]],
+    pinned: tuple[int, int],
+    store_fd: int,
+    db_name: str,
+) -> None:
+    """Prove SQLite opened the pinned DB inode (and only in-store sidecars).
+
+    A path-based check after connect cannot see a symlink that was swapped in
+    before connect and swapped back afterwards; the live file descriptors of
+    the connection can. Every regular file descriptor opened by SQLite must
+    be the pinned database inode or a regular (non-symlink) entry of the
+    pinned store directory.
+    """
+    allowed = {pinned}
+    lock_inode = _entry_regular_inode(store_fd, _LOCK_NAME)
+    if lock_inode is not None:
+        allowed.add(lock_inode)
+    for suffix in ("-wal", "-shm", "-journal"):
+        inode = _entry_regular_inode(store_fd, db_name + suffix)
+        if inode is not None:
+            allowed.add(inode)
+    after = _snapshot_regular_fds()
+    opened = [inode for fd, inode in after.items() if fd not in before]
+    if pinned not in opened:
+        raise PathEscapeError(
+            "sqlite connection did not open the pinned database file"
+        )
+    for inode in opened:
+        if inode not in allowed:
+            raise PathEscapeError(
+                "sqlite connection opened a file outside the pinned store"
+            )
 
 
 class BaseDbBackend(MemrackBackend):
@@ -256,8 +579,76 @@ class BaseDbBackend(MemrackBackend):
         super().__init__()
         self._db: sqlite3.Connection | None = None
         self._path: Path | None = None
+        self._lock_fd: int | None = None
+        self._poisoned = False
 
     # ── lifecycle ──
+
+    @staticmethod
+    def _open_lock_fd(store_fd: int) -> int:
+        try:
+            return os.open(
+                _LOCK_NAME,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=store_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PathEscapeError(
+                    f"symlinked scope path component not allowed: {_LOCK_NAME}"
+                ) from exc
+            raise PathLawError(f"cannot open store lock {_LOCK_NAME}: {exc}") from exc
+
+    @classmethod
+    def _release_lock(cls, lock_fd: int | None) -> None:
+        if lock_fd is None or lock_fd < 0:
+            return
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+    @classmethod
+    def _cleanup_created_entries(
+        cls, store_fd: int, lock_fd: int, db_name: str
+    ) -> None:
+        """Remove a fresh DB only if this initializer exclusively owns names.
+
+        Every live backend holds a shared flock on the store lock for its
+        lifetime; an initializer in the connect/schema/migration window holds
+        one too. Cleanup requires an exclusive non-blocking lock after
+        releasing our own shared lock, so another live or in-flight instance
+        (in this or another process) always makes cleanup skip — never
+        unlinking a database another instance initialized/committed.
+        """
+        cls._release_lock(lock_fd)
+        try:
+            guard_fd = cls._open_lock_fd(store_fd)
+        except PathLawError:
+            return
+        try:
+            try:
+                fcntl.flock(guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _LOG.info(
+                    "base-db cleanup skipped: another instance holds the store"
+                )
+                return
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    os.unlink(db_name + suffix, dir_fd=store_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    _LOG.warning(
+                        "base-db cleanup failed for %s%s: %s",
+                        db_name,
+                        suffix,
+                        exc,
+                    )
+        finally:
+            os.close(guard_fd)
 
     def initialize(
         self, session_id="", hermes_home=None, provider_config=None, **kwargs
@@ -266,19 +657,62 @@ class BaseDbBackend(MemrackBackend):
         paths = scope_paths(home)
         with self._lock:
             assert_scope_contained(paths)
-            # Directory traversal is dir_fd + O_NOFOLLOW (race-safe); the pinned
-            # store dir fd keeps the validated inode across connect. Once the
-            # verified store directory is opened, its entries are trusted: an
-            # actor able to mutate entries inside the 0700 store dir has the
-            # same access as the database itself (trusted-directory threat model).
             store_fd = open_scope_dirs(paths)
+            lock_fd = -1
+            keep_lock = False
             try:
+                lock_fd = self._open_lock_fd(store_fd)
+                # Shared: concurrent initializers may proceed, while cleanup of
+                # a fresh DB requires exclusive ownership of the names.
+                fcntl.flock(lock_fd, fcntl.LOCK_SH)
                 assert_store_fd_current(store_fd, paths)
                 db_path = paths.memrack_db
-                db_existed = self._entry_exists(store_fd, db_path.name)
+                db_name = db_path.name
+                existed = self._entry_exists(store_fd, db_name)
+                db_created = False
+                if existed:
+                    try:
+                        db_fd = os.open(
+                            db_name,
+                            os.O_RDWR | os.O_NOFOLLOW,
+                            dir_fd=store_fd,
+                        )
+                    except OSError as exc:
+                        raise self._entry_open_error(db_name, exc) from exc
+                else:
+                    try:
+                        db_fd = os.open(
+                            db_name,
+                            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=store_fd,
+                        )
+                        db_created = True
+                    except FileExistsError:
+                        try:
+                            db_fd = os.open(
+                                db_name,
+                                os.O_RDWR | os.O_NOFOLLOW,
+                                dir_fd=store_fd,
+                            )
+                        except OSError as exc:
+                            raise self._entry_open_error(db_name, exc) from exc
+                    except OSError as exc:
+                        raise self._entry_open_error(db_name, exc) from exc
+                try:
+                    pinned_st = os.fstat(db_fd)
+                    if not stat.S_ISREG(pinned_st.st_mode):
+                        raise PathLawError(
+                            f"database entry is not a regular file: {db_name}"
+                        )
+                    pinned_inode = (pinned_st.st_dev, pinned_st.st_ino)
+                finally:
+                    os.close(db_fd)
+                before_fds = _snapshot_regular_fds()
                 try:
                     conn = sqlite3.connect(
-                        f"/proc/self/fd/{store_fd}/{db_path.name}",
+                        f"file:/proc/self/fd/{store_fd}/{db_name}?mode=rw",
+                        uri=True,
                         check_same_thread=False,
                         timeout=5.0,
                         isolation_level=None,
@@ -287,37 +721,79 @@ class BaseDbBackend(MemrackBackend):
                     try:
                         assert_store_fd_current(store_fd, paths)
                     except PathLawError as escape:
+                        if db_created:
+                            self._cleanup_created_entries(
+                                store_fd, lock_fd, db_name
+                            )
+                            lock_fd = -1
                         raise escape from exc
-                    if not db_existed:
-                        self._discard_scope_entries(store_fd, db_path.name)
+                    if db_created:
+                        self._cleanup_created_entries(store_fd, lock_fd, db_name)
+                        lock_fd = -1
                     raise
                 try:
-                    # connect is a swap window (sqlite resolves the path once):
-                    # re-verify the whole chain before any schema/SQL runs.
                     assert_store_fd_current(store_fd, paths)
-                    conn.executescript(_SCHEMA)
+                    _verify_sqlite_fds(before_fds, pinned_inode, store_fd, db_name)
+                    _validate_existing_schema(conn)
+                    with _transaction(conn):
+                        for statement in _SCHEMA_STATEMENTS:
+                            conn.execute(statement)
+                        pointer_cols = _table_columns(conn, "pointers") or []
+                        if "target" in pointer_cols:
+                            conn.execute(
+                                "CREATE UNIQUE INDEX IF NOT EXISTS"
+                                " pointers_target ON pointers(target)"
+                                " WHERE target IS NOT NULL"
+                            )
+                        assert_store_fd_current(store_fd, paths)
+                    # Migrations stay patchable top-level calls; each is
+                    # transactional and never nests inside the DDL txn.
+                    self._migrate_fact_owners(conn)
+                    self._migrate_pointer_targets(conn)
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("PRAGMA busy_timeout=3000")
-                    self._migrate_fact_owners(conn)
-                    self._enforce_db_mode(store_fd, db_path.name)
-                    # fail closed before publishing: a scope swap during schema
-                    # or migration never hands out a live connection.
+                    # Open WAL/SHM fds while the pinned store path is still
+                    # valid; an empty transaction forces SQLite to open them so
+                    # a later ancestor rename cannot redirect sidecar lookup.
+                    with _transaction(conn):
+                        pass
+                    self._enforce_db_mode(store_fd, db_name)
                     assert_store_fd_current(store_fd, paths)
+                    _verify_sqlite_fds(before_fds, pinned_inode, store_fd, db_name)
                 except BaseException:
-                    conn.close()
-                    if not db_existed:
-                        self._discard_scope_entries(store_fd, db_path.name)
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    if db_created:
+                        self._cleanup_created_entries(store_fd, lock_fd, db_name)
+                        lock_fd = -1
                     raise
+                old = self._db
+                old_lock = self._lock_fd
+                self._db = conn
+                self._path = db_path
+                self._lock_fd = lock_fd
+                self._poisoned = False
+                keep_lock = True
+                if old is not None:
+                    try:
+                        old.close()
+                    except sqlite3.Error:
+                        _LOG.warning("base-db old connection close failed")
+                self._release_lock(old_lock)
             finally:
+                if not keep_lock and lock_fd >= 0:
+                    self._release_lock(lock_fd)
                 os.close(store_fd)
-            old = self._db
-            self._db = conn
-            self._path = db_path
-            if old is not None:
-                try:
-                    old.close()
-                except sqlite3.Error:
-                    _LOG.warning("base-db old connection close failed")
+
+    @staticmethod
+    def _entry_open_error(name: str, exc: OSError) -> PathLawError:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+            return PathEscapeError(
+                f"symlinked or non-regular database entry not allowed: {name}"
+            )
+        return PathLawError(f"cannot open database entry {name}: {exc}")
 
     @staticmethod
     def _entry_exists(store_fd: int, name: str) -> bool:
@@ -328,22 +804,6 @@ class BaseDbBackend(MemrackBackend):
         except OSError as exc:
             raise PathLawError(f"cannot stat scope entry {name!r}: {exc}") from exc
         return True
-
-    @staticmethod
-    def _discard_scope_entries(store_fd: int, name: str) -> None:
-        """Remove store files this initialize call created before failing closed.
-
-        The pinned fd addresses the validated store inode, so cleanup deletes
-        exactly the files this run created (database + WAL/SHM/journal) and
-        leaves no database behind after an aborted scope swap.
-        """
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            try:
-                os.unlink(name + suffix, dir_fd=store_fd)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                _LOG.warning("base-db cleanup failed for %s%s: %s", name, suffix, exc)
 
     def _enforce_db_mode(self, store_fd: int, name: str) -> None:
         try:
@@ -360,15 +820,12 @@ class BaseDbBackend(MemrackBackend):
     def _migrate_fact_owners(self, db: sqlite3.Connection) -> None:
         """Backfill per-row owners for stores written before fact_owners existed.
 
-        Legacy ownership is irrecoverable in full: the first writer generation
-        stored mirrors through the ordinary write path (`source='write'`) and
-        explicit facts could carry any target hint, so a `write`-sourced row
-        with a `builtin:<src>#<hash8>` target is ambiguous. Conservative policy
-        (see `_legacy_owners`): a non-`write` source keeps its exact mirror
-        identity; a `source='write'` row always keeps `write` (explicit data is
-        never deletable by a mirror remove) and only records the mirror claim
-        alongside. Ownership duplicates the old schema lost cannot be
-        reconstructed and stay single-owner. Idempotent.
+        Legacy ownership is irrecoverable in full (see `_legacy_owners`):
+        every legacy row keeps `write` because the old schema recorded only
+        the first writer; a non-`write` source keeps its exact identity; a
+        `write`-sourced row with a content-derived mirror target also keeps
+        the mirror claim. A mirror remove retracts only the mirror claim and
+        never deletes historical data. Idempotent.
         """
         with _transaction(db):
             rows = db.execute(
@@ -383,13 +840,67 @@ class BaseDbBackend(MemrackBackend):
                         (fact_id, owner),
                     )
 
+    def _migrate_pointer_targets(self, db: sqlite3.Connection) -> None:
+        """Materialize collision-safe pointer targets and legacy aliases.
+
+        Stores written before `pointers.target` existed get the column, a
+        legacy alias map (ambiguous aliases marked -1) and a stored target per
+        row. New canonical targets avoid every existing target/location/alias
+        of another row, so a delivered target round-trips even after later
+        inserts and reopen. Idempotent.
+        """
+        cols = _table_columns(db, "pointers") or []
+        with _transaction(db):
+            if "target" not in cols:
+                rows = db.execute(
+                    "SELECT id, subject, location FROM pointers ORDER BY id"
+                ).fetchall()
+                db.execute("ALTER TABLE pointers ADD COLUMN target TEXT")
+                for alias, pointer_id in sorted(
+                    _legacy_pointer_alias_map(rows).items()
+                ):
+                    db.execute(
+                        "INSERT OR REPLACE INTO pointer_aliases(alias, pointer_id)"
+                        " VALUES(?,?)",
+                        (alias, pointer_id),
+                    )
+                for row_id, _subject, location in rows:
+                    preferred = _legacy_c0_pointer_target(row_id, location, rows)
+                    target = _allocate_pointer_target(
+                        db, row_id, location, preferred=preferred
+                    )
+                    db.execute(
+                        "UPDATE pointers SET target=? WHERE id=?",
+                        (target, row_id),
+                    )
+            else:
+                missing = db.execute(
+                    "SELECT id, location FROM pointers WHERE target IS NULL"
+                    " ORDER BY id"
+                ).fetchall()
+                for row_id, location in missing:
+                    target = _allocate_pointer_target(db, row_id, location)
+                    db.execute(
+                        "UPDATE pointers SET target=? WHERE id=?",
+                        (target, row_id),
+                    )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS pointers_target"
+                " ON pointers(target) WHERE target IS NOT NULL"
+            )
+
     def shutdown(self) -> None:
         with self._lock:
             if self._db is not None:
                 try:
                     self._db.close()
+                except sqlite3.Error:
+                    _LOG.warning("base-db connection close failed")
                 finally:
                     self._db = None
+            self._release_lock(self._lock_fd)
+            self._lock_fd = None
+            self._poisoned = False
 
     @property
     def db_path(self) -> Path | None:
@@ -397,6 +908,11 @@ class BaseDbBackend(MemrackBackend):
 
     def _connection(self) -> sqlite3.Connection:
         if self._db is None:
+            if self._poisoned:
+                raise RuntimeError(
+                    "base-db connection was discarded after a failed rollback;"
+                    " initialize() again"
+                )
             raise RuntimeError("base-db backend is not initialized")
         return self._db
 
@@ -442,28 +958,13 @@ class BaseDbBackend(MemrackBackend):
     def _pointer_target(
         self, db: sqlite3.Connection, pointer_id: int, location: str
     ) -> str:
-        """Stable pointer target derived from identity, never from row counts.
-
-        The earliest row for a location keeps the legacy `pointer:<location>`
-        form (stable under future inserts because id order does not change);
-        every other row — duplicate locations, `#digits` locations and
-        locations whose bare form would read as a legacy `loc#id` target —
-        gets the canonical `pointer:#<id>` form.
-        """
-        canonical = f"{_POINTER_PREFIX}#{pointer_id}"
-        if (
-            isinstance(location, str)
-            and location
-            and _POINTER_CANONICAL_RE.match(location) is None
-            and _LEGACY_POINTER_RE.match(location) is None
-        ):
-            first = db.execute(
-                "SELECT id FROM pointers WHERE location=? ORDER BY id LIMIT 1",
-                (location,),
-            ).fetchone()
-            if first is not None and first[0] == pointer_id:
-                return f"{_POINTER_PREFIX}{location}"
-        return canonical
+        """Return the stored, collision-safe pointer target for this row."""
+        row = db.execute(
+            "SELECT target FROM pointers WHERE id=?", (pointer_id,)
+        ).fetchone()
+        if row is not None and isinstance(row[0], str) and row[0]:
+            return row[0]
+        return f"{_POINTER_PREFIX}#{pointer_id}"
 
     # ── write ──
 
@@ -474,7 +975,7 @@ class BaseDbBackend(MemrackBackend):
         session = _validate_session_id(session_id)
         with self._lock:
             db = self._connection()
-            with _transaction(db):
+            with _transaction(db, owner=self):
                 return self._write_fact_db(
                     db,
                     kind,
@@ -548,11 +1049,16 @@ class BaseDbBackend(MemrackBackend):
         now = utc_now_iso()
         with self._lock:
             db = self._connection()
-            with _transaction(db):
-                db.execute(
+            with _transaction(db, owner=self):
+                cur = db.execute(
                     "INSERT INTO pointers(subject, location, kind, ts, checked)"
                     " VALUES(?,?,?,?,'')",
                     (subject, location, kind, now),
+                )
+                row_id = cur.lastrowid
+                target = _allocate_pointer_target(db, row_id, location)
+                db.execute(
+                    "UPDATE pointers SET target=? WHERE id=?", (target, row_id)
                 )
                 self._fts_rebuild(db)
 
@@ -745,31 +1251,69 @@ class BaseDbBackend(MemrackBackend):
         rest = target[len(_POINTER_PREFIX):]
         if not rest:
             return None
-        candidates = self._pointer_candidates(db, rest)
-        if not candidates:
-            return None
-        # A target that exactly one row still emits today (search() delivers
-        # it) always resolves to that row: the round-trip law is unconditional.
-        emitters = [
-            row
-            for row in candidates
-            if self._pointer_target(db, row[0], row[2]) == target
+        stored = db.execute(
+            "SELECT id, subject, location, ts FROM pointers WHERE target=?",
+            (target,),
+        ).fetchall()
+        aliases = [
+            row[0]
+            for row in db.execute(
+                "SELECT pointer_id FROM pointer_aliases WHERE alias=?", (target,)
+            ).fetchall()
         ]
-        if len(emitters) == 1:
-            row = emitters[0]
-        elif not emitters and len(candidates) == 1:
-            row = candidates[0]
-        else:
-            # Genuinely conflicting legacy alias (e.g. `pointer:loc#1`: row id 1
-            # at location `loc` vs location `loc#1`, or `pointer:#1`: canonical
-            # row 1 vs legacy bare location `#1`). Never silently return the
-            # wrong row — refuse and log instead.
+        if len(stored) > 1:
             _LOG.warning(
-                "base-db pointer target %r is ambiguous across legacy aliases"
-                " — refusing to guess",
+                "base-db pointer target %r is stored more than once — refusing",
                 target,
             )
             return None
+        if stored:
+            row = stored[0]
+            if any(pid < 0 or pid != row[0] for pid in aliases):
+                _LOG.warning(
+                    "base-db pointer target %r conflicts with a legacy alias"
+                    " — refusing to guess",
+                    target,
+                )
+                return None
+        elif aliases:
+            distinct = set(aliases)
+            if len(distinct) != 1 or next(iter(distinct)) < 0:
+                _LOG.warning(
+                    "base-db pointer target %r is ambiguous across legacy"
+                    " aliases — refusing to guess",
+                    target,
+                )
+                return None
+            pid = next(iter(distinct))
+            row = db.execute(
+                "SELECT id, subject, location, ts FROM pointers WHERE id=?",
+                (pid,),
+            ).fetchone()
+            if row is None:
+                return None
+        else:
+            candidates = self._pointer_candidates(db, rest)
+            if not candidates:
+                return None
+            # A target that exactly one row emits today always resolves to that
+            # row: the round-trip law is unconditional.
+            emitters = [
+                cand
+                for cand in candidates
+                if self._pointer_target(db, cand[0], cand[2]) == target
+            ]
+            if len(emitters) == 1:
+                row = emitters[0]
+            elif not emitters and len(candidates) == 1:
+                row = candidates[0]
+            else:
+                _LOG.warning(
+                    "base-db pointer target %r is ambiguous across aliases"
+                    " — refusing to guess",
+                    target,
+                )
+                return None
         pid, subject, location, ts = row
         return {
             "target": self._pointer_target(db, pid, location),
@@ -850,7 +1394,7 @@ class BaseDbBackend(MemrackBackend):
             db = self._connection()
             if not int_ids:
                 return 0
-            with _transaction(db):
+            with _transaction(db, owner=self):
                 for i in int_ids:
                     cur = db.execute("UPDATE facts SET hits=hits+1 WHERE id=?", (i,))
                     if cur.rowcount > 0:
@@ -896,7 +1440,7 @@ class BaseDbBackend(MemrackBackend):
             entry_hash = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()[:8]
             with self._lock:
                 db = self._connection()
-                with _transaction(db):
+                with _transaction(db, owner=self):
                     if previous and action in ("patch", "replace"):
                         # patch/replace respect previous_content: the old entry
                         # leaves and the edited entry arrives in ONE transaction
@@ -920,7 +1464,7 @@ class BaseDbBackend(MemrackBackend):
     def _remove_facts(self, needle, base_target) -> dict:
         with self._lock:
             db = self._connection()
-            with _transaction(db):
+            with _transaction(db, owner=self):
                 return self._remove_facts_db(db, needle, base_target)
 
     def _owners_for_row(self, db, fact_id, target, content, source) -> set[str]:

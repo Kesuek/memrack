@@ -45,7 +45,15 @@ CREATE TABLE IF NOT EXISTS pointers (
   location TEXT NOT NULL,
   kind     TEXT,
   ts       TEXT NOT NULL,
-  checked  TEXT                   -- pointer existence-check marker
+  checked  TEXT,                  -- pointer existence-check marker
+  target   TEXT                   -- stored collision-safe target (migrated)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pointers_target
+  ON pointers(target) WHERE target IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pointer_aliases (
+  alias      TEXT PRIMARY KEY,    -- legacy target string
+  pointer_id INTEGER NOT NULL     -- row id; -1 = irrecoverably ambiguous
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
@@ -94,16 +102,23 @@ because the pre-`fact_owners` schema cannot express every distinction:
 - the second generation recorded mirrors as `source='builtin:<src>'` while
   explicit facts kept `source='write'` and any target hint.
 
-Conservative policy: a non-`write` source is owned by that exact mirror
-identity (only); a `source='write'` row is **always** owned by `write`, so no
-mirror operation can delete it, and when its target is the exact
-content-derived mirror target the mirror claim is recorded alongside
-(`write` + `<src>`): a mirror remove retracts only its own claim and the row
-survives. Explicit data is therefore never lost to a historical hint, at the
-cost that a first-generation mirror row stays behind as a `write`-owned fact
-(raw contents can never be recreated once deleted). Ownership duplicates the
-old schema dropped (one row, one source column) cannot be reconstructed and
-remain single-owner.
+Conservative policy: **every** migrated row keeps the explicit `write` owner,
+because the old schema recorded only the first writer (a later explicit
+duplicate kept the mirror `source='builtin:<src>'`). A non-`write` source is
+preserved **byte-for-byte** as an additional owner (no `.strip()`:
+`builtin:memory ` is a distinct source from `builtin:memory`), and a
+`source='write'` row whose target is the exact content-derived mirror target
+also records that mirror claim (`write` + `<src>`). A mirror remove retracts
+only its own claim; historical rows are never deleted. The cost is that an
+old mirror-only row stays behind as a `write`-owned fact. Exact source
+identity also means a `memory ` remove never matches a `memory` row.
+
+Residual ambiguity: v1 (`29ebef0b99`) hashed the **raw** mirror input but
+stored the `.strip()`ed content. When raw input had leading/trailing
+whitespace the content-derived hash suffix cannot be reconstructed from the
+stored content, so no mirror claim is invented (the row is kept as
+`write`-owned and mirror remove returns `not_found`). Ownership duplicates the
+old schema dropped (one row, one source column) cannot be reconstructed.
 
 Exact mirror-remove identity requires BOTH the content hash (the row really
 holds the needle) AND the owning identity: a matching target string never
@@ -112,52 +127,93 @@ row falls through to the contained substring search.
 
 ## Pointer targets and legacy aliases
 
-New pointer targets are stable identity-based values: the earliest pointer
-for a plain location keeps `pointer:<location>`, every other row uses the
-canonical `pointer:#<id>`. The old scheme emitted `pointer:<location>` for a
-unique location and `pointer:<location>#<id>` for duplicate locations, which
-is inherently ambiguous against locations that themselves end in `#<digits>`
-or `#<id>` (e.g. `pointer:loc#1` could be row id 1 at `loc` or location
-`loc#1`; `pointer:#1` could be canonical row 1 or the old bare location
-`#1`). `get()` resolves a target that exactly one row currently emits to
-that row (so every delivered target round-trips, and the canonical form wins
-over a shadowed legacy reading); otherwise it collects every row the alias
-could denote under the old and new scheme and returns the row only when that
-set is unambiguous. A genuinely conflicting alias returns `None` (with a
-warning log) rather than silently returning the wrong row; the affected rows
-stay reachable through their newly emitted targets. Aliases can become
-ambiguous when later inserts introduce the conflicting location — the
-conservative answer is `None` again, never a guess.
+Pointer targets are **stored** in `pointers.target` (unique where non-null),
+never recomputed from row counts. A new pointer prefers `pointer:<location>`
+only when it is the earliest row for a plain location and that target is free
+of every other row's location, canonical/legacy parse and alias; otherwise it
+gets `pointer:#<id>` (or a `~N` suffixed variant if that is taken). Because
+the target is stored, every `search()` target round-trips through `get()`
+after later inserts and after reopen, even when a location later looks like
+another scheme's target.
+
+Migration of predecessor pointer stores (no `target` column) records a
+legacy alias map in `pointer_aliases`: every target the old c0d518 scheme
+(`pointer:<location>` / `pointer:<location>#<id>`) or the later canonical
+`#<id>` scheme could resolve, with conflicts marked `-1`. `get()` resolves
+an exact stored target first, then a unique legacy alias, then unambiguous
+legacy parsing for new stores; a `-1`/conflicting alias returns `None` with a
+warning (fail closed). Canonical target allocation refuses any target used by
+another row's location, canonical/legacy parse, stored target or alias, so a
+legacy alias can never silently reroute to a newly allocated canonical row
+(e.g. an old c0d518 `pointer:#1` for location `#1` vs a canonical row id 1).
 
 ## Scope containment and threat model
 
-Scope directory creation/open walks components with `dir_fd` +
-`O_DIRECTORY|O_NOFOLLOW` and pins the validated store directory fd across
-`sqlite3.connect` (`/proc/self/fd/...`). The pinned fd is re-verified against
-a fresh no-follow walk of the whole chain from the resolved home
-(`assert_store_fd_current`) — never `os.stat` on the joined path, which would
-follow a symlinked ancestor — at three checkpoints: before connect,
-immediately after connect (sqlite resolves the path once; before any schema
-or SQL), and immediately before the connection is published. A swapped
-ancestor (`<home>/plugin-data` renamed out of the home and symlinked back) or
-a replaced store directory raises `PathEscapeError`: initialization fails
-closed with no connection published, and when this run created the database
-file(s) they are unlinked through the pinned fd so no database is left behind.
+`scope_paths()` resolves the home root **once**; every later open/check uses
+that literal anchor with `O_DIRECTORY|O_NOFOLLOW` (never re-resolving, so a
+home renamed and replaced by a symlink after anchoring is rejected without
+touching the outside target). Directory creation/open walks components with
+`dir_fd` + `O_DIRECTORY|O_NOFOLLOW` and pins the validated store directory fd
+across `sqlite3.connect` (`/proc/self/fd/...`). The pinned fd is re-verified
+against a fresh no-follow walk from the anchor (`assert_store_fd_current`) at
+three checkpoints: before connect, immediately after connect, and before
+publication.
 
-Enforceable trust boundary: every path used for opening is resolved through
-`O_NOFOLLOW` components, and all writes go through the pinned directory fd /
-the live connection's open descriptors (SQLite resolves the `/proc/self/fd`
-path once at connect and keeps the database, WAL and SHM open), so no write
-ever lands in an unvalidated inode or through a symlinked ancestor. An actor
-with write access to an ancestor of the store (e.g. the home directory) can
-still *rename* an already-validated directory between two checkpoints; that
-relocates the very same 0700 store inode this process validated, which is
-detected at the next checkpoint and fails initialization closed. After
-publication, renames do not redirect the live connection (proven by
+The database file itself is also pinned: before connect the initializer
+opens/creates `memrack.db` through the store fd with
+`O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW` (or `O_RDWR|O_NOFOLLOW` for existing),
+recording its inode, and connects with URI `mode=rw`. Immediately after
+connect (before any schema/SQL) it inspects the process's newly opened regular
+file descriptors: the database fd must be that exact pinned inode, and later
+any WAL/SHM fd must be a regular entry of the pinned store directory. A
+DB-file symlink swap before connect — even one swapped back before the path
+check — therefore fails closed without schema/SQL touching the outside file.
+After setting WAL mode an empty transaction opens the WAL/SHM descriptors
+while the pinned path is still valid, so a later ancestor rename cannot
+redirect sidecar lookup.
+
+Initialization cleanup is ownership-safe across instances and processes:
+`.memrack.lock` in the store dir is opened `O_NOFOLLOW`; every live backend
+and every in-flight initializer holds a shared `flock`, while removing a
+freshly created database requires a non-blocking exclusive `flock` after
+releasing our own shared lock. If another instance initialized/committed the
+same store, the exclusive lock fails and cleanup skips — a live/committed
+database and its sidecars are never unlinked.
+
+Failed initialization on an existing DB validates required columns **before**
+any DDL or journal-mode pragma, so an incomplete/invalid existing DB is left
+unmodified (the predecessor's partial-schema mutation is gone). Schema DDL
+runs one statement at a time inside an explicit transaction, and each
+migration is its own transaction; DDL is additive, so if a later migration
+or containment check fails after an earlier additive migration committed,
+those forward-compatible schema objects remain (no data is deleted). If
+`COMMIT` and `ROLLBACK` both fail, the connection is closed/poisoned and the
+backend drops it: the failed row cannot be read through the connection and
+the original exception is preserved.
+
+Explicit trust limits (not claimed as mitigated):
+
+- **Home/root swap requires write access to the home parent.** Replacing the
+  home path with a symlink is rejected (`O_NOFOLLOW` on the literal anchor).
+  An actor with write access to the home parent can rename the home and create
+  a different real directory at the same name; the resolved anchor then names
+  a new root and initialization operates on it. That parent write is outside
+  this implementation's trust model.
+- **Ancestor/store/DB-component swap requires write access to the directory
+  entries above or inside the store.** A swapped ancestor or store dir is
+  detected by the no-follow chain/inode checks and fails closed; a swapped
+  `memrack.db` entry is detected by the pinned-inode fd proof. An actor able
+  to mutate entries inside the 0700 store directory already has
+  database-level access; the fd proof still prevents a DB-component swap from
+  publishing or writing schema outside, but the transient sidecar/journal
+  open window between checkpoints requires the same store-dir write and is
+  not claimed as a separate sandbox. Cleanup removes only names addressed
+  through the pinned store fd under the exclusive flock; files an attacker
+  relocates outside that directory are never followed or deleted.
+
+After publication, renames do not redirect the live connection (proven by
 `test_swapped_ancestor_after_publish_never_redirects_writes`); a later
-`initialize()` through the swapped chain fails closed. Entries inside the
-verified 0700 store directory are trusted: an actor able to mutate them
-already has database-level access (trusted-directory threat model).
+`initialize()` through the swapped chain fails closed.
 
 ## Deletes and the removed vec table (historical, pre-split stores)
 

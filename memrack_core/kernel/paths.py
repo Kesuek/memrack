@@ -102,8 +102,14 @@ _SCOPE_COMPONENTS: tuple[tuple[str, ...], ...] = (
 
 
 def assert_scope_contained(paths: ScopePaths) -> None:
-    """Reject symlinked scope components before any side effect (Path-Law)."""
-    root = paths.home.expanduser().resolve()
+    """Reject symlinked scope components before any side effect (Path-Law).
+
+    `paths.home` is the already-resolved anchor from `scope_paths()`; it is
+    never re-resolved here, so replacing the home path with a symlink after
+    the anchor was fixed cannot redirect the check (the home swap requires
+    write access to the home's parent, which is outside the trust boundary).
+    """
+    root = Path(paths.home).expanduser()
     for parts in _SCOPE_COMPONENTS:
         current = root
         for part in parts:
@@ -187,8 +193,22 @@ def open_scope_dirs(paths: ScopePaths) -> int:
     without creating anything outside the home. The returned fd pins the
     validated store directory inode for the caller's subsequent open/connect.
     """
-    root = paths.home.expanduser().resolve()
-    ensure_dir(root)
+    # `paths.home` is the one-time resolved anchor; opening the literal path
+    # with O_NOFOLLOW rejects a home replaced by a symlink after anchoring.
+    root = Path(paths.home).expanduser()
+    try:
+        root_st = os.lstat(root)
+    except FileNotFoundError:
+        ensure_dir(root)
+    except OSError as exc:
+        raise PathLawError(f"cannot stat home root {root}: {exc}") from exc
+    else:
+        if stat.S_ISLNK(root_st.st_mode):
+            raise PathEscapeError(
+                f"symlinked home root not allowed: {root}"
+            )
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise PathLawError(f"home root is not a directory: {root}")
     home_fd = -1
     try:
         home_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -237,7 +257,7 @@ def _open_scope_chain(paths: ScopePaths) -> int:
     O_DIRECTORY|O_NOFOLLOW instead, so a swapped ancestor fails exactly like a
     swapped store directory.
     """
-    root = paths.home.expanduser().resolve()
+    root = Path(paths.home).expanduser()
     try:
         current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
