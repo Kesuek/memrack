@@ -1,5 +1,5 @@
 """memrack_core.ltm — long-term memory (rewrite)."""
 
-from . import sdk
+from . import capabilities, cards, conformance, docking, registry, sdk
 
-__all__ = ["sdk"]
+__all__ = ["capabilities", "cards", "conformance", "docking", "registry", "sdk"]

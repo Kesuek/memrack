@@ -32,7 +32,7 @@ from memrack_core.kernel.paths import (
 )
 from ..sdk import MemrackBackend
 
-__all__ = ["BaseDbBackend"]
+__all__ = ["BaseDbBackend", "export_backend"]
 
 _LOG = get_logger("ltm.base_db")
 _SQLITE_CONNECT = sqlite3.connect
@@ -1752,3 +1752,8 @@ class BaseDbBackend(MemrackBackend):
 
     def card_modes(self) -> tuple[str, ...]:
         return ("fts", "pointers")
+
+
+def export_backend() -> BaseDbBackend:
+    """Registry entry point: one base-db built-in instance."""
+    return BaseDbBackend()

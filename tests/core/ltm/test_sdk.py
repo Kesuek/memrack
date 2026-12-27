@@ -1,4 +1,13 @@
-"""tests/core/ltm/test_sdk.py — contract tests for memrack_core.ltm.sdk (L1)."""
+"""tests/core/ltm/test_sdk.py — contract tests for memrack_core.ltm.sdk (L1).
+
+Import-law note: `memrack_core/ltm/**` stays stdlib + `memrack_core` only,
+with ONE documented exception: the third-party allowlist {"yaml",
+"sqlite_vec"} (PyYAML for docked manifest cards, sqlite-vec for the vec
+backend). Those packages must be imported lazily inside functions — never at
+module top level — so importing a module never requires the optional
+dependency. The test below enforces both halves: allowlist membership AND
+lazy (non-top-level) placement.
+"""
 
 import sys
 import threading
@@ -129,8 +138,10 @@ def test_no_legacy_writeable_flag_or_export():
 def test_ltm_package_export_surface():
     import memrack_core.ltm as ltm
 
-    assert ltm.__all__ == ["sdk"]
+    assert ltm.__all__ == ["capabilities", "cards", "conformance", "docking", "registry", "sdk"]
     assert ltm.sdk is sdk
+    for name in ltm.__all__:
+        assert getattr(ltm, name) is not None
     assert set(sdk.__all__) == {"MemrackBackend", "fts_match_tokens"}
 
 
@@ -144,29 +155,33 @@ def test_ltm_imports_only_stdlib_and_core_no_legacy_no_print():
     files = sorted(ltm_dir.rglob("*.py"))
     assert files
     allowed = set(sys.stdlib_module_names) | {"memrack_core"}
+    third_party = {"yaml", "sqlite_vec"}
     legacy = {"memrack", "backends", "buffer", "config_schema", "cli"}
     for f in files:
         tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
-        for node in ast.walk(tree):
+        imports = _imports_with_function_depth(tree)
+        for node, inside_function in imports:
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".")[0]
-                    assert top not in legacy, f"{f}: legacy import {alias.name}"
-                    assert top not in {"agent", "plugins"}, f"{f}: forbidden import {alias.name}"
-                    assert not top.startswith("hermes"), f"{f}: hermes import {alias.name}"
-                    assert top in allowed, f"{f}: non-stdlib/core import {alias.name}"
-            elif isinstance(node, ast.ImportFrom) and node.level > 0 and node.module:
-                top = node.module.split(".")[0]
-                assert top not in legacy, f"{f}: legacy relative import {node.module}"
-                assert top not in {"agent", "plugins"}, f"{f}: forbidden relative import {node.module}"
-                assert not top.startswith("hermes"), f"{f}: hermes relative import {node.module}"
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                top = node.module.split(".")[0]
-                assert top not in legacy, f"{f}: legacy import {node.module}"
-                assert top not in {"agent", "plugins"}, f"{f}: forbidden import {node.module}"
-                assert not top.startswith("hermes"), f"{f}: hermes import {node.module}"
-                assert top in allowed, f"{f}: non-stdlib/core import {node.module}"
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                tops = [alias.name.split(".")[0] for alias in node.names]
+            elif node.module:
+                tops = [node.module.split(".")[0]]
+            else:
+                tops = []
+            for top in tops:
+                assert top not in legacy, f"{f}: legacy import {top}"
+                assert top not in {"agent", "plugins"}, f"{f}: forbidden import {top}"
+                assert not top.startswith("hermes"), f"{f}: hermes import {top}"
+                if not isinstance(node, ast.Import) and node.level > 0:
+                    continue  # relative imports stay inside the package
+                if top in third_party:
+                    assert inside_function, (
+                        f"{f}: third-party import {top} must be lazy (inside a function), "
+                        "never at module top level"
+                    )
+                    continue
+                assert top in allowed, f"{f}: non-stdlib/core import {top}"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id not in {"print", "__import__"}, f"{f}: {node.func.id}() call"
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 # dynamic imports and qualified prints: static string args are checked,
@@ -177,11 +192,30 @@ def test_ltm_imports_only_stdlib_and_core_no_legacy_no_print():
                         top = arg.value.split(".")[0]
                         assert top not in legacy | {"agent", "plugins"}, f"{f}: dynamic import {arg.value}"
                         assert not top.startswith("hermes"), f"{f}: dynamic import {arg.value}"
-                        assert top in allowed, f"{f}: dynamic import {arg.value}"
+                        assert top in allowed | third_party, f"{f}: dynamic import {arg.value}"
                 if node.func.attr == "print":
                     value = node.func.value
                     if isinstance(value, ast.Name) and value.id in {"builtins", "__builtins__"}:
                         raise AssertionError(f"{f}: qualified print() call")
+
+
+def _imports_with_function_depth(tree):
+    """Yield (import node, inside_function) for every Import/ImportFrom node."""
+    import ast
+
+    found = []
+
+    def walk(node, inside_function):
+        for child in ast.iter_child_nodes(node):
+            nested = inside_function or isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                found.append((child, inside_function))
+            walk(child, nested)
+
+    walk(tree, False)
+    return found
 
 
 def test_fts_columns_iterator_is_not_drained_twice():

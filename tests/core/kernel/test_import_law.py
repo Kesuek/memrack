@@ -52,10 +52,44 @@ def test_memrack_core_imports_no_legacy():
 
 
 def test_memrack_core_stdlib_only():
+    """memrack_core is stdlib + core; third-party only lazily inside functions.
+
+    Allowlist: {"yaml", "sqlite_vec"} — optional dependencies imported at the
+    point of use (docked manifest cards, vec backend). A module-level import
+    of either would make importing a module require the optional dependency,
+    so top-level placement is rejected. Mirrors the LTM import-law gate.
+    """
     allowed = set(sys.stdlib_module_names) | {"memrack_core"}
+    third_party = {"yaml", "sqlite_vec"}
     for f in _files():
-        bad = _abs_tops(_parse(f)) - allowed
-        assert not bad, f"{f}: non-stdlib imports {bad}"
+        for top, inside_function in _imports_with_function_depth(_parse(f)):
+            if top in third_party:
+                assert inside_function, (
+                    f"{f}: third-party import {top} must be lazy (inside a function), "
+                    "never at module top level"
+                )
+                continue
+            assert top in allowed, f"{f}: non-stdlib imports {top}"
+
+
+def _imports_with_function_depth(tree):
+    """Every absolute import as (top-level module, inside_function)."""
+    entries = []
+
+    def walk(node, inside_function):
+        for child in ast.iter_child_nodes(node):
+            nested = inside_function or isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            if isinstance(child, ast.Import):
+                for alias in child.names:
+                    entries.append((alias.name.split(".")[0], inside_function))
+            elif isinstance(child, ast.ImportFrom) and child.level == 0 and child.module:
+                entries.append((child.module.split(".")[0], inside_function))
+            walk(child, nested)
+
+    walk(tree, False)
+    return entries
 
 
 def test_kernel_imports_only_kernel():

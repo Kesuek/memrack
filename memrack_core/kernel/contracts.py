@@ -56,6 +56,9 @@ CARD_FIELDS: tuple[str, ...] = (
     "mirrored_tools",
     "forward_turns",
     "forward_transcript",
+    "get",
+    "pages",
+    "ingest",
 )
 
 ANSWER_FIELDS: tuple[str, ...] = (
@@ -294,6 +297,9 @@ class Card:
     mirrored_tools: dict[str, str] | None = None
     forward_turns: bool | None = None
     forward_transcript: bool | None = None
+    get: bool = False
+    pages: bool = False
+    ingest: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
