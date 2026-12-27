@@ -2569,6 +2569,7 @@ def test_touch_rejects_non_iterable_ids(backend):
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _PREDECESSORS = {
     "c0d518258f": "8bd225a8c42d24da368ef5142d1004e9c21a398992f8fdc5bdaacdb65b0bad9c",
+    "7afd169110": "1367e80965f8ff5910cdbc7ddbfb9b35271876c2fce92e39bd40a708823d460b",
     "29ebef0b99": "d76e61c036984569d6682cc5195a4ed0bb06d19cf16c39bfbd250fd72b2c7c2b",
 }
 
@@ -3165,3 +3166,339 @@ def test_fts_literal_nul_read_your_write_k1_independent(backend, content):
     hits = backend.search(content, "fts", 1)
     assert [h["content"] for h in hits] == [content]
     assert hits[0]["target"] == out["target"]
+
+
+# ── review r5 regressions: closed-peer cleanup, staged migration, fd attribution ──
+
+
+def test_failed_initializer_preserves_closed_peer_thread_commit(tmp_path):
+    home = tmp_path / "home"
+    started = threading.Event()
+    done = threading.Event()
+    results = {}
+    a = BaseDbBackend()
+    b = BaseDbBackend()
+
+    def conflict(conn):
+        started.set()
+        assert done.wait(10)
+        raise RuntimeError("A fails after B closed")
+
+    a._migrate_fact_owners = conflict
+
+    def run_b():
+        assert started.wait(10)
+        try:
+            b.initialize(session_id="B", hermes_home=str(home))
+            results["write"] = b.write("explicit", "durable closed peer fact")
+            b.shutdown()
+        except BaseException as exc:  # pragma: no cover - diagnostic
+            results["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=run_b)
+    thread.start()
+    try:
+        with pytest.raises(RuntimeError, match="A fails after B closed"):
+            a.initialize(session_id="A", hermes_home=str(home))
+    finally:
+        thread.join(10)
+    assert not thread.is_alive()
+    assert "error" not in results
+    assert results["write"]["status"] == "stored"
+    db_path = home / "plugin-data" / "memrack" / "memrack.db"
+    assert db_path.is_file()
+    reopened = _open_new(home)
+    try:
+        hits = reopened.search("durable closed peer", "fts", 5)
+        assert hits and hits[0]["content"] == "durable closed peer fact"
+    finally:
+        reopened.shutdown()
+
+
+def test_failed_initializer_preserves_closed_peer_process_commit(tmp_path):
+    home = tmp_path / "home"
+    ready = tmp_path / "ready"
+    go = tmp_path / "go"
+    child_script = tmp_path / "child_a_closed.py"
+    child_script.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from memrack_core.ltm.backends.base_db import BaseDbBackend\n"
+        "home, ready, go = sys.argv[1:4]\n"
+        "a = BaseDbBackend()\n"
+        "def conflict(conn):\n"
+        "    Path(ready).write_text('1')\n"
+        "    deadline = time.time() + 10\n"
+        "    while not Path(go).exists() and time.time() < deadline:\n"
+        "        time.sleep(0.02)\n"
+        "    raise RuntimeError('process failure after peer closed')\n"
+        "a._migrate_fact_owners = conflict\n"
+        "try:\n"
+        "    a.initialize(session_id='A', hermes_home=home)\n"
+        "except RuntimeError as exc:\n"
+        "    print('failed:', exc)\n"
+        "else:\n"
+        "    raise SystemExit('expected failure')\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(_REPO_ROOT)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    child = subprocess.Popen(
+        [sys.executable, str(child_script), str(home), str(ready), str(go)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 10
+        while not ready.exists() and time.time() < deadline:
+            assert child.poll() is None
+            time.sleep(0.02)
+        assert ready.exists()
+        b = _open_new(home)
+        try:
+            assert b.write("explicit", "cross-process closed peer")["status"] == "stored"
+            b.shutdown()
+        except BaseException:
+            b.shutdown()
+            raise
+        go.write_text("1", encoding="utf-8")
+        stdout, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (stdout, stderr)
+        assert "process failure after peer closed" in stdout
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    db_path = home / "plugin-data" / "memrack" / "memrack.db"
+    assert db_path.is_file()
+    reopened = _open_new(home)
+    try:
+        hits = reopened.search("cross-process closed peer", "fts", 5)
+        assert hits and hits[0]["content"] == "cross-process closed peer"
+    finally:
+        reopened.shutdown()
+
+
+@pytest.mark.parametrize("via_7afd", [False, True])
+def test_staged_c0d518_mirror_plus_explicit_duplicate_survives_remove(
+    tmp_path, via_7afd
+):
+    home = tmp_path / "home"
+    old = _load_predecessor("c0d518258f")
+    ob = old()
+    ob.initialize(session_id="OLD", hermes_home=str(home))
+    try:
+        mirrored = ob.on_memory_write(
+            "add", "memory", "staged duplicate explicit fact", session_id="OLD"
+        )
+        explicit = ob.write(
+            "explicit", "staged duplicate explicit fact", session_id="OLD"
+        )
+        assert mirrored["status"] == "stored"
+        assert explicit["status"] == "duplicate"
+        explicit_target = explicit["target"]
+    finally:
+        ob.shutdown()
+    if via_7afd:
+        mid = _load_predecessor("7afd169110")
+        mb = mid()
+        mb.initialize(session_id="MID", hermes_home=str(home))
+        try:
+            assert mb._db.execute(
+                "SELECT owner FROM fact_owners ORDER BY owner"
+            ).fetchall() == [("builtin:memory",)]
+        finally:
+            mb.shutdown()
+    b = _open_new(home)
+    try:
+        assert _owners(b, explicit["id"]) == {"write", "builtin:memory"}
+        out = b.on_memory_write(
+            "remove", "memory", "staged duplicate explicit fact", session_id="NEW"
+        )
+        assert out["status"] == "removed" and out["removed"] == 1
+        assert b.get(explicit_target)["content"] == "staged duplicate explicit fact"
+        assert _owners(b, explicit["id"]) == {"write"}
+    finally:
+        b.shutdown()
+    reopened = _open_new(home)
+    try:
+        assert reopened.get(explicit_target)["content"] == "staged duplicate explicit fact"
+        assert _owners(reopened, explicit["id"]) == {"write"}
+    finally:
+        reopened.shutdown()
+
+
+@pytest.mark.parametrize("via_7afd", [False, True])
+def test_staged_c0d518_whitespace_source_never_crosses_remove(tmp_path, via_7afd):
+    home = tmp_path / "home"
+    old = _load_predecessor("c0d518258f")
+    ob = old()
+    ob.initialize(session_id="OLD", hermes_home=str(home))
+    try:
+        spaced = ob.on_memory_write(
+            "add", "memory ", "staged spaced source fact", session_id="OLD"
+        )
+        plain = ob.on_memory_write(
+            "add", "memory", "staged plain source fact", session_id="OLD"
+        )
+        assert spaced["status"] == "stored" and plain["status"] == "stored"
+    finally:
+        ob.shutdown()
+    if via_7afd:
+        mid = _load_predecessor("7afd169110")
+        mb = mid()
+        mb.initialize(session_id="MID", hermes_home=str(home))
+        try:
+            owners = mb._db.execute(
+                "SELECT owner FROM fact_owners WHERE fact_id=? ORDER BY owner",
+                (spaced["id"],),
+            ).fetchall()
+            # intermediate migration normalized trailing whitespace
+            assert owners == [("builtin:memory",)]
+        finally:
+            mb.shutdown()
+    b = _open_new(home)
+    try:
+        assert _owners(b, spaced["id"]) == {"write", "builtin:memory "}
+        assert "builtin:memory" not in _owners(b, spaced["id"])
+        wrong = b.on_memory_write(
+            "remove", "memory", "staged spaced source fact", session_id="NEW"
+        )
+        assert wrong["status"] == "not_found" and wrong["removed"] == 0
+        assert b.get(spaced["target"])["content"] == "staged spaced source fact"
+        exact = b.on_memory_write(
+            "remove", "memory ", "staged spaced source fact", session_id="NEW"
+        )
+        assert exact["status"] == "removed" and exact["removed"] == 1
+        assert b.get(spaced["target"])["content"] == "staged spaced source fact"
+        assert _owners(b, spaced["id"]) == {"write"}
+        assert b.get(plain["target"])["content"] == "staged plain source fact"
+    finally:
+        b.shutdown()
+    reopened = _open_new(home)
+    try:
+        assert _owners(reopened, spaced["id"]) == {"write"}
+        assert reopened.get(spaced["target"])["content"] == "staged spaced source fact"
+    finally:
+        reopened.shutdown()
+
+
+def test_staged_intermediate_owners_are_conservative_and_idempotent(tmp_path):
+    home = tmp_path / "home"
+    old = _load_predecessor("c0d518258f")
+    ob = old()
+    ob.initialize(session_id="OLD", hermes_home=str(home))
+    try:
+        shared = ob.on_memory_write(
+            "add", "memory", "shared staged all owners", session_id="OLD"
+        )
+        ob.write("explicit", "shared staged all owners", session_id="OLD")
+        archive = ob.on_memory_write(
+            "add", "memory#archive", "archive staged owner", session_id="OLD"
+        )
+        plain = ob.write("explicit", "plain staged explicit", session_id="OLD")
+    finally:
+        ob.shutdown()
+    mid = _load_predecessor("7afd169110")
+    mb = mid()
+    mb.initialize(session_id="MID", hermes_home=str(home))
+    mb.shutdown()
+    snapshots = []
+    for _ in range(2):
+        b = _open_new(home)
+        try:
+            snapshots.append(
+                b._db.execute(
+                    "SELECT fact_id, owner FROM fact_owners ORDER BY fact_id, owner"
+                ).fetchall()
+            )
+            for fact_id in (shared["id"], archive["id"], plain["id"]):
+                assert "write" in _owners(b, fact_id)
+        finally:
+            b.shutdown()
+    assert snapshots[0] == snapshots[1]
+    assert snapshots[0] == [
+        (shared["id"], "builtin:memory"),
+        (shared["id"], "write"),
+        (archive["id"], "builtin:memory#archive"),
+        (archive["id"], "write"),
+        (plain["id"], "write"),
+    ]
+
+
+def test_unrelated_concurrent_thread_fd_does_not_break_initialize(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    other = tmp_path / "unrelated.bin"
+    other.write_bytes(b"benign")
+    ready = threading.Event()
+    opened = threading.Event()
+    fds = []
+
+    def keeper():
+        assert ready.wait(10)
+        fds.append(os.open(other, os.O_RDWR))
+        opened.set()
+
+    thread = threading.Thread(target=keeper)
+    thread.start()
+    real_connect = base_db_module.sqlite3.connect
+
+    def hooked(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        ready.set()
+        assert opened.wait(10)
+        return conn
+
+    monkeypatch.setattr(base_db_module.sqlite3, "connect", hooked)
+    b = BaseDbBackend()
+    try:
+        b.initialize(session_id="S", hermes_home=str(home))
+        assert b.write("explicit", "thread safe fd")["status"] == "stored"
+    finally:
+        thread.join(10)
+        for fd in fds:
+            os.close(fd)
+        b.shutdown()
+
+
+def test_parallel_initialization_different_homes_with_real_threads(tmp_path, monkeypatch):
+    barrier = threading.Barrier(2, timeout=10)
+    real_connect = base_db_module.sqlite3.connect
+
+    def hooked(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        barrier.wait()
+        return conn
+
+    backends = [BaseDbBackend(), BaseDbBackend()]
+    results = [None, None]
+
+    def worker(index):
+        try:
+            backends[index].initialize(
+                session_id=f"S{index}", hermes_home=str(tmp_path / str(index))
+            )
+            results[index] = "SUCCESS"
+        except BaseException as exc:  # pragma: no cover - diagnostic
+            results[index] = f"{type(exc).__name__}: {exc}"
+
+    monkeypatch.setattr(base_db_module.sqlite3, "connect", hooked)
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    try:
+        for thread in threads:
+            assert not thread.is_alive()
+        assert results == ["SUCCESS", "SUCCESS"]
+        for index, b in enumerate(backends):
+            assert b.write("explicit", f"home {index}")["status"] == "stored"
+    finally:
+        for b in backends:
+            b.shutdown()

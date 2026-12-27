@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS pointer_aliases (
   pointer_id INTEGER NOT NULL     -- row id; -1 = irrecoverably ambiguous
 );
 
+CREATE TABLE IF NOT EXISTS store_meta (
+  key   TEXT PRIMARY KEY,         -- owner_model, initialized
+  value TEXT NOT NULL             -- durable migration/init markers
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
     content, content='facts', content_rowid='id');      -- external-content
 CREATE VIRTUAL TABLE IF NOT EXISTS pointers_fts USING fts5(
@@ -100,7 +105,10 @@ because the pre-`fact_owners` schema cannot express every distinction:
   mirror-looking target is **ambiguous**: it may be an explicit fact with a
   chosen hint or a mirror entry;
 - the second generation recorded mirrors as `source='builtin:<src>'` while
-  explicit facts kept `source='write'` and any target hint.
+  explicit facts kept `source='write'` and any target hint;
+- the intermediate owner backfill (7afd169110) dropped the `write` claim for
+  non-`write` sources and stripped whitespace from source identities into
+  `fact_owners`, although the old `facts.source` column kept the exact string.
 
 Conservative policy: **every** migrated row keeps the explicit `write` owner,
 because the old schema recorded only the first writer (a later explicit
@@ -112,6 +120,18 @@ also records that mirror claim (`write` + `<src>`). A mirror remove retracts
 only its own claim; historical rows are never deleted. The cost is that an
 old mirror-only row stays behind as a `write`-owned fact. Exact source
 identity also means a `memory ` remove never matches a `memory` row.
+
+Stores upgraded through the intermediate owner backfill are reconciled on
+first open by the current owner model (`store_meta.owner_model = 2`): existing
+owner rows are not trusted as complete. Every existing claim is preserved,
+`write` is restored for every historical row, and a whitespace source that was
+provably normalized to `source.strip()` (the row's only recorded owner is the
+stripped form while `facts.source` differs) has the wrong normalized owner
+removed and the exact source restored. Ambiguous rows are never assigned an
+invented source as certain; they keep every claim plus the conservative
+`write` claim, so a mirror remove retracts only the mirror claim and the data
+row survives. Once stamped, the stamp makes reopen idempotent and stops
+re-adding retracted owners; ownerless rows are still backfilled on every open.
 
 Residual ambiguity: v1 (`29ebef0b99`) hashed the **raw** mirror input but
 stored the `.strip()`ed content. When raw input had leading/trailing
@@ -163,22 +183,29 @@ The database file itself is also pinned: before connect the initializer
 opens/creates `memrack.db` through the store fd with
 `O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW` (or `O_RDWR|O_NOFOLLOW` for existing),
 recording its inode, and connects with URI `mode=rw`. Immediately after
-connect (before any schema/SQL) it inspects the process's newly opened regular
-file descriptors: the database fd must be that exact pinned inode, and later
-any WAL/SHM fd must be a regular entry of the pinned store directory. A
-DB-file symlink swap before connect — even one swapped back before the path
-check — therefore fails closed without schema/SQL touching the outside file.
-After setting WAL mode an empty transaction opens the WAL/SHM descriptors
-while the pinned path is still valid, so a later ancestor rename cannot
-redirect sidecar lookup.
+connect (before any schema/SQL) it verifies the canonical main database path
+reported by SQLite resolves to that exact pinned inode and attributes newly
+opened regular descriptors to SQLite by matching each descriptor's `/proc`
+link path against that canonical database path (and its `-wal`/`-shm`/
+`-journal` siblings); unrelated descriptors opened concurrently by other
+threads are not attributed to SQLite. Those SQLite descriptors must be the
+pinned inode or regular entries of the pinned store directory. A DB-file
+symlink swap before connect — even one swapped back before the path check —
+therefore fails closed without schema/SQL touching the outside file. After
+setting WAL mode an empty transaction opens the WAL/SHM descriptors while
+the pinned path is still valid, so a later ancestor rename cannot redirect
+sidecar lookup.
 
-Initialization cleanup is ownership-safe across instances and processes:
-`.memrack.lock` in the store dir is opened `O_NOFOLLOW`; every live backend
-and every in-flight initializer holds a shared `flock`, while removing a
-freshly created database requires a non-blocking exclusive `flock` after
-releasing our own shared lock. If another instance initialized/committed the
-same store, the exclusive lock fails and cleanup skips — a live/committed
-database and its sidecars are never unlinked.
+A successful initialization commits a durable `store_meta.initialized`
+marker. Initialization cleanup is ownership-safe across instances and
+processes: `.memrack.lock` in the store dir is opened `O_NOFOLLOW`; every
+live backend and every in-flight initializer holds a shared `flock`, while
+removing a freshly created database requires a non-blocking exclusive `flock`
+after releasing our own shared lock AND proving the database has no durable
+state (no `initialized` marker and no committed fact/pointer rows; any
+inspection error skips cleanup). A concurrently initialized/committed
+database — whether the peer is still live, in flight, or already shut down
+and its flock released — and its sidecars are therefore never unlinked.
 
 Failed initialization on an existing DB validates required columns **before**
 any DDL or journal-mode pragma, so an incomplete/invalid existing DB is left
@@ -191,7 +218,8 @@ those forward-compatible schema objects remain (no data is deleted). If
 backend drops it: the failed row cannot be read through the connection and
 the original exception is preserved.
 
-Explicit trust limits (not claimed as mitigated):
+Explicit trust limits (not claimed as mitigated; accepting these as
+user-approved sandbox exclusions requires operator sign-off):
 
 - **Home/root swap requires write access to the home parent.** Replacing the
   home path with a symlink is rejected (`O_NOFOLLOW` on the literal anchor).
@@ -202,14 +230,22 @@ Explicit trust limits (not claimed as mitigated):
 - **Ancestor/store/DB-component swap requires write access to the directory
   entries above or inside the store.** A swapped ancestor or store dir is
   detected by the no-follow chain/inode checks and fails closed; a swapped
-  `memrack.db` entry is detected by the pinned-inode fd proof. An actor able
+  `memrack.db` entry is detected by the pinned-inode proof. An actor able
   to mutate entries inside the 0700 store directory already has
-  database-level access; the fd proof still prevents a DB-component swap from
-  publishing or writing schema outside, but the transient sidecar/journal
-  open window between checkpoints requires the same store-dir write and is
-  not claimed as a separate sandbox. Cleanup removes only names addressed
-  through the pinned store fd under the exclusive flock; files an attacker
-  relocates outside that directory are never followed or deleted.
+  database-level access; the pinned-inode proof still prevents a DB-component
+  swap from publishing or writing schema outside, but the transient
+  sidecar/journal open window between checkpoints requires the same store-dir
+  write and is not claimed as a separate sandbox. Cleanup removes only names
+  addressed through the pinned store fd under the exclusive flock; files an
+  attacker relocates outside that directory are never followed or deleted.
+- **Legacy pointer-target compatibility may be irrecoverable.** Predecessor
+  c0d518 and canonical-id pointer schemes can emit the same legacy string for
+  different rows (e.g. `pointer:#1`). When both interpretations exist in a
+  migrated store, `get()` fails closed (`None` + warning) rather than
+  guessing; the current backend's stored targets always round-trip. Preserving
+  every historical ambiguous target simultaneously is not possible without a
+  product/contract decision, and is reported as an explicit limitation rather
+  than a compatibility PASS.
 
 After publication, renames do not redirect the live connection (proven by
 `test_swapped_ancestor_after_publish_never_redirects_writes`); a later

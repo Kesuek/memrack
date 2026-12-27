@@ -35,6 +35,7 @@ from ..sdk import MemrackBackend
 __all__ = ["BaseDbBackend"]
 
 _LOG = get_logger("ltm.base_db")
+_SQLITE_CONNECT = sqlite3.connect
 _COLUMN_PREFIX_RE = re.compile(r"(\w+):")
 _TOKEN_SPLIT_RE = re.compile(r"\W+")
 _FACT_ID_TARGET_RE = re.compile(r"^base-db:(\d+)$")
@@ -102,11 +103,21 @@ _SCHEMA_STATEMENTS = (
     CREATE VIRTUAL TABLE IF NOT EXISTS pointers_fts USING fts5(
         subject, location, content='pointers', content_rowid='id')
     """,
+    """
+    CREATE TABLE IF NOT EXISTS store_meta (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+    """,
 )
 
 _POINTER_PREFIX = "pointer:"
 _FACT_PREFIX = "base-db:"
 _EXPLICIT_OWNER = "write"
+_OWNER_MODEL_KEY = "owner_model"
+_OWNER_MODEL_VERSION = "2"
+_INITIALIZED_KEY = "initialized"
+_INITIALIZED_VALUE = "1"
 
 
 def _safe_match(query, columns) -> str:
@@ -502,8 +513,8 @@ def _allocate_pointer_target(db, row_id: int, location: str, preferred=None) -> 
         suffix += 1
 
 
-def _snapshot_regular_fds() -> dict[int, tuple[int, int]]:
-    snapshot: dict[int, tuple[int, int]] = {}
+def _snapshot_regular_fds() -> dict[int, tuple[tuple[int, int], str | None]]:
+    snapshot: dict[int, tuple[tuple[int, int], str | None]] = {}
     try:
         names = os.listdir("/proc/self/fd")
     except OSError as exc:
@@ -515,11 +526,17 @@ def _snapshot_regular_fds() -> dict[int, tuple[int, int]]:
         except (ValueError, OSError):
             continue
         if stat.S_ISREG(st.st_mode):
-            snapshot[fd] = (st.st_dev, st.st_ino)
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                target = None
+            snapshot[fd] = ((st.st_dev, st.st_ino), target)
     return snapshot
 
 
-def _entry_regular_inode(store_fd: int, name: str) -> tuple[int, int] | None:
+def _entry_regular_inode(
+    store_fd: int, name: str, *, reject_non_regular: bool = False
+) -> tuple[int, int] | None:
     try:
         st = os.stat(name, dir_fd=store_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -527,43 +544,121 @@ def _entry_regular_inode(store_fd: int, name: str) -> tuple[int, int] | None:
     except OSError:
         return None
     if not stat.S_ISREG(st.st_mode):
+        if reject_non_regular:
+            raise PathEscapeError(
+                f"symlinked or non-regular store entry not allowed: {name}"
+            )
         return None
     return (st.st_dev, st.st_ino)
 
 
 def _verify_sqlite_fds(
-    before: dict[int, tuple[int, int]],
     pinned: tuple[int, int],
     store_fd: int,
     db_name: str,
+    conn: sqlite3.Connection,
 ) -> None:
     """Prove SQLite opened the pinned DB inode (and only in-store sidecars).
 
-    A path-based check after connect cannot see a symlink that was swapped in
-    before connect and swapped back afterwards; the live file descriptors of
-    the connection can. Every regular file descriptor opened by SQLite must
-    be the pinned database inode or a regular (non-symlink) entry of the
-    pinned store directory.
+    Attribution is path-based per descriptor (readlink of each open regular
+    fd) against the canonical main database path SQLite reports; unrelated
+    fds opened concurrently by other threads are not attributed to SQLite,
+    and concurrent descriptor-number reuse cannot hide SQLite's own fds.
+    A final DB-component symlink swap (even one swapped back before this
+    check) makes SQLite resolve a different canonical path/inode and fails.
     """
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error as exc:
+        raise PathLawError(f"cannot inspect sqlite database paths: {exc}") from exc
+    main_path = next((r[2] for r in rows if r[1] == "main"), None)
+    if not isinstance(main_path, str) or not main_path.startswith("/"):
+        raise PathEscapeError(
+            "sqlite connection did not open the pinned database file"
+        )
+    try:
+        main_st = os.stat(main_path)
+    except OSError as exc:
+        raise PathEscapeError(
+            "sqlite connection database path is not inspectable"
+        ) from exc
+    if (main_st.st_dev, main_st.st_ino) != pinned:
+        raise PathEscapeError(
+            "sqlite connection did not open the pinned database file"
+        )
     allowed = {pinned}
     lock_inode = _entry_regular_inode(store_fd, _LOCK_NAME)
     if lock_inode is not None:
         allowed.add(lock_inode)
     for suffix in ("-wal", "-shm", "-journal"):
-        inode = _entry_regular_inode(store_fd, db_name + suffix)
+        inode = _entry_regular_inode(
+            store_fd, db_name + suffix, reject_non_regular=True
+        )
         if inode is not None:
             allowed.add(inode)
+    sqlite_paths = {main_path}
+    for suffix in ("-wal", "-shm", "-journal"):
+        sqlite_paths.add(main_path + suffix)
     after = _snapshot_regular_fds()
-    opened = [inode for fd, inode in after.items() if fd not in before]
-    if pinned not in opened:
-        raise PathEscapeError(
-            "sqlite connection did not open the pinned database file"
-        )
-    for inode in opened:
+    sqlite_fds = [
+        entry for entry in after.values() if entry[1] in sqlite_paths
+    ]
+    for inode, _target in sqlite_fds:
         if inode not in allowed:
             raise PathEscapeError(
                 "sqlite connection opened a file outside the pinned store"
             )
+    # The main descriptor must be open and point at the pinned inode.
+    if not any(
+        inode == pinned and target == main_path for inode, target in sqlite_fds
+    ):
+        raise PathEscapeError(
+            "sqlite connection did not open the pinned database file"
+        )
+
+
+def _db_has_durable_state(store_fd: int, db_name: str) -> bool:
+    """True if the database was initialized/completed or holds any rows.
+
+    Cleanup of a failed fresh initializer must never unlink a peer's durable
+    store. Any inspection failure is treated as durable (fail closed).
+    """
+    try:
+        probe = _SQLITE_CONNECT(
+            f"file:/proc/self/fd/{store_fd}/{db_name}?mode=ro",
+            uri=True,
+            timeout=2.0,
+            isolation_level=None,
+        )
+    except sqlite3.Error:
+        return True
+    try:
+        tables = {
+            r[0]
+            for r in probe.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "store_meta" in tables:
+            row = probe.execute(
+                "SELECT value FROM store_meta WHERE key=?",
+                (_INITIALIZED_KEY,),
+            ).fetchone()
+            if row is not None and row[0] == _INITIALIZED_VALUE:
+                return True
+        for table in ("facts", "pointers"):
+            if table in tables and probe.execute(
+                f"SELECT 1 FROM {table} LIMIT 1"
+            ).fetchone() is not None:
+                return True
+        return False
+    except sqlite3.Error:
+        return True
+    finally:
+        try:
+            probe.close()
+        except sqlite3.Error:
+            pass
 
 
 class BaseDbBackend(MemrackBackend):
@@ -618,9 +713,10 @@ class BaseDbBackend(MemrackBackend):
         Every live backend holds a shared flock on the store lock for its
         lifetime; an initializer in the connect/schema/migration window holds
         one too. Cleanup requires an exclusive non-blocking lock after
-        releasing our own shared lock, so another live or in-flight instance
-        (in this or another process) always makes cleanup skip — never
-        unlinking a database another instance initialized/committed.
+        releasing our own shared lock AND proves the database has no durable
+        state (no successful-initialize marker, no committed facts/pointers):
+        a live, in-flight, or already-shut-down peer's store is never
+        unlinked. Any inspection error skips cleanup (fail closed).
         """
         cls._release_lock(lock_fd)
         try:
@@ -633,6 +729,13 @@ class BaseDbBackend(MemrackBackend):
             except BlockingIOError:
                 _LOG.info(
                     "base-db cleanup skipped: another instance holds the store"
+                )
+                return
+            if cls._entry_exists(store_fd, db_name) and _db_has_durable_state(
+                store_fd, db_name
+            ):
+                _LOG.info(
+                    "base-db cleanup skipped: database holds durable peer state"
                 )
                 return
             for suffix in ("", "-wal", "-shm", "-journal"):
@@ -708,7 +811,6 @@ class BaseDbBackend(MemrackBackend):
                     pinned_inode = (pinned_st.st_dev, pinned_st.st_ino)
                 finally:
                     os.close(db_fd)
-                before_fds = _snapshot_regular_fds()
                 try:
                     conn = sqlite3.connect(
                         f"file:/proc/self/fd/{store_fd}/{db_name}?mode=rw",
@@ -733,7 +835,7 @@ class BaseDbBackend(MemrackBackend):
                     raise
                 try:
                     assert_store_fd_current(store_fd, paths)
-                    _verify_sqlite_fds(before_fds, pinned_inode, store_fd, db_name)
+                    _verify_sqlite_fds(pinned_inode, store_fd, db_name, conn)
                     _validate_existing_schema(conn)
                     with _transaction(conn):
                         for statement in _SCHEMA_STATEMENTS:
@@ -759,7 +861,16 @@ class BaseDbBackend(MemrackBackend):
                         pass
                     self._enforce_db_mode(store_fd, db_name)
                     assert_store_fd_current(store_fd, paths)
-                    _verify_sqlite_fds(before_fds, pinned_inode, store_fd, db_name)
+                    _verify_sqlite_fds(pinned_inode, store_fd, db_name, conn)
+                    # Durable proof that this initialization completed: a
+                    # failed concurrent initializer's cleanup checks this and
+                    # preserves the committed store even after this peer closed.
+                    with _transaction(conn, owner=self):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO store_meta(key, value)"
+                            " VALUES(?,?)",
+                            (_INITIALIZED_KEY, _INITIALIZED_VALUE),
+                        )
                 except BaseException:
                     try:
                         conn.close()
@@ -818,27 +929,75 @@ class BaseDbBackend(MemrackBackend):
             os.close(fd)
 
     def _migrate_fact_owners(self, db: sqlite3.Connection) -> None:
-        """Backfill per-row owners for stores written before fact_owners existed.
+        """Backfill/reconcile per-row owners for stores written before the
+        current owner model existed.
 
         Legacy ownership is irrecoverable in full (see `_legacy_owners`):
         every legacy row keeps `write` because the old schema recorded only
         the first writer; a non-`write` source keeps its exact identity; a
         `write`-sourced row with a content-derived mirror target also keeps
         the mirror claim. A mirror remove retracts only the mirror claim and
-        never deletes historical data. Idempotent.
+        never deletes historical data.
+
+        Intermediate stores (e.g. upgraded by 7afd169110) may already carry
+        owner rows backfilled by that earlier migration: those dropped the
+        `write` claim for non-`write` sources and stripped whitespace from
+        source identities. Stores without the current owner-model stamp are
+        reconciled conservatively: every owner claim is preserved, the
+        explicit `write` claim is restored, and a whitespace source that was
+        provably normalized to its stripped form is restored byte-for-byte
+        (the wrong normalized owner is removed). Rows gaining the stamp are
+        thereafter exact; ownerless rows are always backfilled on open.
+        Idempotent.
         """
         with _transaction(db):
-            rows = db.execute(
+            row = db.execute(
+                "SELECT value FROM store_meta WHERE key=?", (_OWNER_MODEL_KEY,)
+            ).fetchone()
+            stamped = row is not None and row[0] == _OWNER_MODEL_VERSION
+            facts = db.execute(
                 "SELECT f.id, f.content, f.target, f.source FROM facts f"
-                " WHERE NOT EXISTS ("
-                "   SELECT 1 FROM fact_owners o WHERE o.fact_id=f.id)"
             ).fetchall()
-            for fact_id, content, target, source in rows:
-                for owner in sorted(_legacy_owners(target, content, source)):
+            for fact_id, content, target, source in facts:
+                existing = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT owner FROM fact_owners WHERE fact_id=?",
+                        (fact_id,),
+                    ).fetchall()
+                }
+                derived = _legacy_owners(target, content, source)
+                if not existing:
+                    desired = derived
+                elif stamped:
+                    continue
+                elif (
+                    isinstance(source, str)
+                    and source != source.strip()
+                    and existing == {source.strip()}
+                ):
+                    # Intermediate migration normalized the source; restore the
+                    # exact identity and never keep the wrong stripped owner.
+                    desired = derived
+                    for owner in existing - desired:
+                        db.execute(
+                            "DELETE FROM fact_owners WHERE fact_id=? AND owner=?",
+                            (fact_id, owner),
+                        )
+                else:
+                    # Pre-stamp owner rows may be incomplete (missing `write`
+                    # or a mirror claim): add conservative claims, remove none.
+                    desired = existing | derived
+                for owner in sorted(desired - existing):
                     db.execute(
-                        "INSERT OR IGNORE INTO fact_owners(fact_id, owner) VALUES(?,?)",
+                        "INSERT OR IGNORE INTO fact_owners(fact_id, owner)"
+                        " VALUES(?,?)",
                         (fact_id, owner),
                     )
+            db.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES(?,?)",
+                (_OWNER_MODEL_KEY, _OWNER_MODEL_VERSION),
+            )
 
     def _migrate_pointer_targets(self, db: sqlite3.Connection) -> None:
         """Materialize collision-safe pointer targets and legacy aliases.
