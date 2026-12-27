@@ -74,6 +74,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS pointers_fts USING fts5(
 
 _POINTER_PREFIX = "pointer:"
 _FACT_PREFIX = "base-db:"
+_EXPLICIT_OWNER = "write"
 
 
 def _safe_match(query, columns) -> str:
@@ -124,16 +125,43 @@ def _transaction(db):
         raise
 
 
+def _validate_text(value, what: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {what} {value!r} (expected str)")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"invalid {what}: not UTF-8 encodable ({exc})") from exc
+    return value
+
+
+def _validate_session_id(session_id) -> str:
+    return _validate_text(session_id, "session_id")
+
+
+def _validate_target_hint(target_hint):
+    if target_hint is None:
+        return None
+    return _validate_text(target_hint, "target_hint")
+
+
 def _validate_write(kind, content):
-    if kind == "curation":  # legacy vocabulary — normalize, never store it
-        kind = "curated"
-    if kind not in WRITE_KINDS:
+    # Frozen contract: kind is exactly {"explicit", "curated"} — the Flow layer
+    # normalizes legacy vocabulary ("curation" -> "curated"); a backend that
+    # silently accepts it would hide an un-normalized Flow.
+    if not isinstance(kind, str) or kind not in WRITE_KINDS:
         raise ValueError(
             f"invalid write kind {kind!r} (expected one of {list(WRITE_KINDS)})"
         )
-    text = content.strip() if isinstance(content, str) else ""
+    if not isinstance(content, str):
+        raise ValueError(f"invalid content {content!r} (expected a non-empty str)")
+    text = content.strip()
     if not text:
         raise ValueError("empty content")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"invalid content: not UTF-8 encodable ({exc})") from exc
     return kind, text
 
 
@@ -181,6 +209,40 @@ def _legacy_mirror_owner(target, content) -> str | None:
     return target[:idx]
 
 
+def _content_hash(content) -> str | None:
+    if not isinstance(content, str):
+        return None
+    try:
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return None
+
+
+def _legacy_owners(target, content, source) -> set[str]:
+    """Conservative owner set for a row written before `fact_owners` existed.
+
+    The old schema cannot tell every mirror row from an explicit one:
+    - the first writer generation sent mirrors through the ordinary write path
+      (`source='write'`, arbitrary `target_hint`) so a `write`-sourced row with
+      a content-derived `builtin:<src>#<hash8>` target is ambiguous;
+    - the second recorded mirrors as `source='builtin:<src>'`, while explicit
+      facts kept `source='write'` and any target hint.
+    Policy: preserve explicit data conservatively and never invent exclusive
+    mirror ownership. A non-`write` source is the exact mirror identity the old
+    mirror writer recorded (that owner only). A `source='write'` row always
+    keeps `write`, so no mirror operation can delete it; when its target is the
+    exact content-derived mirror target the mirror claim `<src>` is recorded
+    alongside, and a mirror remove retracts only its own claim.
+    """
+    src = source.strip() if isinstance(source, str) else ""
+    if src and src != _EXPLICIT_OWNER:
+        return {src}
+    mirror = _legacy_mirror_owner(target, content)
+    if mirror is not None:
+        return {_EXPLICIT_OWNER, mirror}
+    return {_EXPLICIT_OWNER}
+
+
 class BaseDbBackend(MemrackBackend):
     """Built-in atomic-fact store: facts + pointers + FTS5, stdlib only."""
 
@@ -213,6 +275,7 @@ class BaseDbBackend(MemrackBackend):
             try:
                 assert_store_fd_current(store_fd, paths)
                 db_path = paths.memrack_db
+                db_existed = self._entry_exists(store_fd, db_path.name)
                 try:
                     conn = sqlite3.connect(
                         f"/proc/self/fd/{store_fd}/{db_path.name}",
@@ -225,16 +288,25 @@ class BaseDbBackend(MemrackBackend):
                         assert_store_fd_current(store_fd, paths)
                     except PathLawError as escape:
                         raise escape from exc
+                    if not db_existed:
+                        self._discard_scope_entries(store_fd, db_path.name)
                     raise
                 try:
+                    # connect is a swap window (sqlite resolves the path once):
+                    # re-verify the whole chain before any schema/SQL runs.
                     assert_store_fd_current(store_fd, paths)
                     conn.executescript(_SCHEMA)
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("PRAGMA busy_timeout=3000")
                     self._migrate_fact_owners(conn)
                     self._enforce_db_mode(store_fd, db_path.name)
+                    # fail closed before publishing: a scope swap during schema
+                    # or migration never hands out a live connection.
+                    assert_store_fd_current(store_fd, paths)
                 except BaseException:
                     conn.close()
+                    if not db_existed:
+                        self._discard_scope_entries(store_fd, db_path.name)
                     raise
             finally:
                 os.close(store_fd)
@@ -246,6 +318,32 @@ class BaseDbBackend(MemrackBackend):
                     old.close()
                 except sqlite3.Error:
                     _LOG.warning("base-db old connection close failed")
+
+    @staticmethod
+    def _entry_exists(store_fd: int, name: str) -> bool:
+        try:
+            os.stat(name, dir_fd=store_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise PathLawError(f"cannot stat scope entry {name!r}: {exc}") from exc
+        return True
+
+    @staticmethod
+    def _discard_scope_entries(store_fd: int, name: str) -> None:
+        """Remove store files this initialize call created before failing closed.
+
+        The pinned fd addresses the validated store inode, so cleanup deletes
+        exactly the files this run created (database + WAL/SHM/journal) and
+        leaves no database behind after an aborted scope swap.
+        """
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                os.unlink(name + suffix, dir_fd=store_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                _LOG.warning("base-db cleanup failed for %s%s: %s", name, suffix, exc)
 
     def _enforce_db_mode(self, store_fd: int, name: str) -> None:
         try:
@@ -262,11 +360,15 @@ class BaseDbBackend(MemrackBackend):
     def _migrate_fact_owners(self, db: sqlite3.Connection) -> None:
         """Backfill per-row owners for stores written before fact_owners existed.
 
-        Legacy mirrors (`builtin:<src>#<hash8>` whose suffix matches the stored
-        content hash) become owned by the exact `<src>` identity; every other
-        ownerless row is owned by its `source` column (`write` for explicit
-        facts). Duplicate ownership that the old schema lost cannot be
-        reconstructed and stays single-owner. Idempotent.
+        Legacy ownership is irrecoverable in full: the first writer generation
+        stored mirrors through the ordinary write path (`source='write'`) and
+        explicit facts could carry any target hint, so a `write`-sourced row
+        with a `builtin:<src>#<hash8>` target is ambiguous. Conservative policy
+        (see `_legacy_owners`): a non-`write` source keeps its exact mirror
+        identity; a `source='write'` row always keeps `write` (explicit data is
+        never deletable by a mirror remove) and only records the mirror claim
+        alongside. Ownership duplicates the old schema lost cannot be
+        reconstructed and stay single-owner. Idempotent.
         """
         with _transaction(db):
             rows = db.execute(
@@ -275,13 +377,11 @@ class BaseDbBackend(MemrackBackend):
                 "   SELECT 1 FROM fact_owners o WHERE o.fact_id=f.id)"
             ).fetchall()
             for fact_id, content, target, source in rows:
-                owner = _legacy_mirror_owner(target, content)
-                if owner is None:
-                    owner = source if isinstance(source, str) and source else "write"
-                db.execute(
-                    "INSERT OR IGNORE INTO fact_owners(fact_id, owner) VALUES(?,?)",
-                    (fact_id, owner),
-                )
+                for owner in sorted(_legacy_owners(target, content, source)):
+                    db.execute(
+                        "INSERT OR IGNORE INTO fact_owners(fact_id, owner) VALUES(?,?)",
+                        (fact_id, owner),
+                    )
 
     def shutdown(self) -> None:
         with self._lock:
@@ -368,18 +468,20 @@ class BaseDbBackend(MemrackBackend):
     # ── write ──
 
     def write(self, kind, content, *, tags=None, target_hint=None, session_id="") -> dict:
-        _validate_write(kind, content)
-        _validate_tags(tags)
+        kind, text = _validate_write(kind, content)
+        tag_list = _validate_tags(tags)
+        hint = _validate_target_hint(target_hint)
+        session = _validate_session_id(session_id)
         with self._lock:
             db = self._connection()
             with _transaction(db):
                 return self._write_fact_db(
                     db,
                     kind,
-                    content,
-                    tags=tags,
-                    target_hint=target_hint,
-                    session_id=session_id,
+                    text,
+                    tags=tag_list,
+                    target_hint=hint,
+                    session_id=session,
                     source="write",
                 )
 
@@ -396,13 +498,15 @@ class BaseDbBackend(MemrackBackend):
     ) -> dict:
         kind, text = _validate_write(kind, content)
         tag_list = _validate_tags(tags)
+        hint = _validate_target_hint(target_hint)
+        session = _validate_session_id(session_id)
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         meta = json.dumps({"tags": tag_list}, ensure_ascii=False)
         now = utc_now_iso()
         cur = db.execute(
             "INSERT OR IGNORE INTO facts(ts, kind, content, target, source,"
             " session_id, hash, hits, meta) VALUES(?,?,?,NULL,?,?,?,0,?)",
-            (now, kind, text, source, session_id, digest, meta),
+            (now, kind, text, source, session, digest, meta),
         )
         if cur.rowcount == 0:  # dedupe hit — existing row wins, owner added
             row = db.execute(
@@ -419,7 +523,7 @@ class BaseDbBackend(MemrackBackend):
                 "ts": row[2],
             }
         rowid = cur.lastrowid
-        target = self._choose_fact_target(db, rowid, target_hint)
+        target = self._choose_fact_target(db, rowid, hint)
         db.execute("UPDATE facts SET target=? WHERE id=?", (target, rowid))
         db.execute(
             "INSERT OR IGNORE INTO fact_owners(fact_id, owner) VALUES(?,?)",
@@ -433,8 +537,12 @@ class BaseDbBackend(MemrackBackend):
         return {"status": "stored", "id": rowid, "target": target, "ts": now}
 
     def write_pointer(self, subject, location, kind=None) -> None:
-        subject = subject.strip() if isinstance(subject, str) else ""
-        location = location.strip() if isinstance(location, str) else ""
+        if not isinstance(subject, str) or not isinstance(location, str):
+            raise ValueError("pointer needs subject AND location")
+        subject = _validate_text(subject, "pointer subject").strip()
+        location = _validate_text(location, "pointer location").strip()
+        if kind is not None:
+            kind = _validate_text(kind, "pointer kind")
         if not (subject and location):
             raise ValueError("pointer needs subject AND location")
         now = utc_now_iso()
@@ -458,6 +566,7 @@ class BaseDbBackend(MemrackBackend):
         _validate_k(k)
         if not isinstance(query, str):
             raise ValueError(f"invalid search query {query!r} (expected str)")
+        _validate_session_id(session_id)
         text = query.strip()
         with self._lock:
             db = self._connection()
@@ -513,8 +622,6 @@ class BaseDbBackend(MemrackBackend):
         fragment = _safe_match(text, ("content",))
         if fragment:
             rows = self._match_rows(db, "facts_fts", sql, fragment, text, k)
-            if rows is None:
-                return []
             if rows:
                 # Read-your-write: a stored fact is always found by its own
                 # full content, even when that content looks like FTS syntax
@@ -523,12 +630,19 @@ class BaseDbBackend(MemrackBackend):
                 return self._format_fact_rows(
                     db, self._merge_fact_rows(exact, rows, k)
                 )
-        exact = self._exact_fact_rows(db, text, k)
-        rows = db.execute(
-            "SELECT id, content, target, ts, hits FROM facts"
-            " WHERE instr(content, ?) > 0 ORDER BY id LIMIT ?",
-            (text, k),
-        ).fetchall()
+        # MATCH failed (unparsable literal such as an embedded NUL) or matched
+        # nothing: exact-content lookup must still answer — read-your-write is
+        # not conditional on the FTS parser accepting the literal.
+        try:
+            exact = self._exact_fact_rows(db, text, k)
+            rows = db.execute(
+                "SELECT id, content, target, ts, hits FROM facts"
+                " WHERE instr(content, ?) > 0 ORDER BY id LIMIT ?",
+                (text, k),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            _LOG.error("base-db fts unusable: %s", exc)
+            return []
         return self._format_fact_rows(db, self._merge_fact_rows(exact, rows, k))
 
     def _format_fact_rows(self, db, rows) -> list[dict]:
@@ -557,16 +671,19 @@ class BaseDbBackend(MemrackBackend):
         fragment = _safe_match(text, ("subject", "location"))
         if fragment:
             rows = self._match_rows(db, "pointers_fts", sql, fragment, text, k)
-            if rows is None:
-                return []
             if rows:
                 return self._format_pointer_rows(db, rows)
-        rows = db.execute(
-            "SELECT id, subject, location, kind, ts FROM pointers"
-            " WHERE instr(subject, ?) > 0 OR instr(location, ?) > 0"
-            " ORDER BY id LIMIT ?",
-            (text, text, k),
-        ).fetchall()
+        # MATCH failed or matched nothing: fall back to the literal substring
+        try:
+            rows = db.execute(
+                "SELECT id, subject, location, kind, ts FROM pointers"
+                " WHERE instr(subject, ?) > 0 OR instr(location, ?) > 0"
+                " ORDER BY id LIMIT ?",
+                (text, text, k),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            _LOG.error("base-db fts unusable: %s", exc)
+            return []
         return self._format_pointer_rows(db, rows)
 
     def _format_pointer_rows(self, db, rows) -> list[dict]:
@@ -628,33 +745,30 @@ class BaseDbBackend(MemrackBackend):
         rest = target[len(_POINTER_PREFIX):]
         if not rest:
             return None
-        row = None
-        canonical = _POINTER_CANONICAL_RE.match(rest)
-        if canonical is not None:
-            pid = int(canonical.group(1))
-            if pid > _MAX_SQLITE_INT:
-                raise ValueError(f"invalid pointer target {target!r}")
-            row = db.execute(
-                "SELECT id, subject, location, ts FROM pointers WHERE id=?",
-                (pid,),
-            ).fetchone()
-        if row is None:
-            split = _LEGACY_POINTER_RE.match(rest)
-            if split is not None:
-                owner_location, pid_text = split.group(1), split.group(2)
-                if len(pid_text) <= 19 and int(pid_text) <= _MAX_SQLITE_INT:
-                    row = db.execute(
-                        "SELECT id, subject, location, ts FROM pointers"
-                        " WHERE id=? AND location=? LIMIT 1",
-                        (int(pid_text), owner_location),
-                    ).fetchone()
-        if row is None:
-            row = db.execute(
-                "SELECT id, subject, location, ts FROM pointers"
-                " WHERE location=? ORDER BY id LIMIT 1",
-                (rest,),
-            ).fetchone()
-        if row is None:
+        candidates = self._pointer_candidates(db, rest)
+        if not candidates:
+            return None
+        # A target that exactly one row still emits today (search() delivers
+        # it) always resolves to that row: the round-trip law is unconditional.
+        emitters = [
+            row
+            for row in candidates
+            if self._pointer_target(db, row[0], row[2]) == target
+        ]
+        if len(emitters) == 1:
+            row = emitters[0]
+        elif not emitters and len(candidates) == 1:
+            row = candidates[0]
+        else:
+            # Genuinely conflicting legacy alias (e.g. `pointer:loc#1`: row id 1
+            # at location `loc` vs location `loc#1`, or `pointer:#1`: canonical
+            # row 1 vs legacy bare location `#1`). Never silently return the
+            # wrong row — refuse and log instead.
+            _LOG.warning(
+                "base-db pointer target %r is ambiguous across legacy aliases"
+                " — refusing to guess",
+                target,
+            )
             return None
         pid, subject, location, ts = row
         return {
@@ -666,12 +780,67 @@ class BaseDbBackend(MemrackBackend):
             "hits": 0,
         }
 
+    @staticmethod
+    def _pointer_candidates(db, rest):
+        """Every pointer row `pointer:<rest>` could denote (old and new scheme).
+
+        - canonical `#<id>` names row id `<id>` (new scheme identity);
+        - the bare form `pointer:<location>` names rows with that exact location;
+        - the legacy duplicate form `pointer:<location>#<id>` names row `<id>`
+          when its location is `<location>`.
+        """
+        found = {}
+
+        def _add(row):
+            if row is not None:
+                found[row[0]] = row
+
+        canonical = _POINTER_CANONICAL_RE.match(rest)
+        if canonical is not None:
+            pid = int(canonical.group(1))
+            if pid > _MAX_SQLITE_INT:
+                raise ValueError(f"invalid pointer target {_POINTER_PREFIX}{rest}")
+            _add(
+                db.execute(
+                    "SELECT id, subject, location, ts FROM pointers WHERE id=?",
+                    (pid,),
+                ).fetchone()
+            )
+        else:
+            split = _LEGACY_POINTER_RE.match(rest)
+            if split is not None:
+                owner_location, pid_text = split.group(1), split.group(2)
+                if len(pid_text) <= 19 and int(pid_text) <= _MAX_SQLITE_INT:
+                    _add(
+                        db.execute(
+                            "SELECT id, subject, location, ts FROM pointers"
+                            " WHERE id=? AND location=? LIMIT 1",
+                            (int(pid_text), owner_location),
+                        ).fetchone()
+                    )
+        for row in db.execute(
+            "SELECT id, subject, location, ts FROM pointers WHERE location=?",
+            (rest,),
+        ).fetchall():
+            _add(row)
+        return list(found.values())
+
     # ── heat ──
 
     def touch(self, ids) -> int:
+        if isinstance(ids, (str, bytes)) or not hasattr(ids, "__iter__"):
+            raise ValueError(
+                f"invalid touch ids {ids!r} (expected an iterable of int ids)"
+            )
+        try:
+            candidates = list(ids)
+        except TypeError as exc:
+            raise ValueError(
+                f"invalid touch ids {ids!r} (expected an iterable of int ids)"
+            ) from exc
         int_ids = [
             i
-            for i in ids
+            for i in candidates
             if isinstance(i, int)
             and not isinstance(i, bool)
             and 0 < i <= _MAX_SQLITE_INT
@@ -709,8 +878,18 @@ class BaseDbBackend(MemrackBackend):
         # The target identifies THE ENTRY, not the file: every mirrored write
         # gets a per-entry target (hash8 suffix). A shared target would let the
         # RRF merge collapse N entries into one and a remove sweep siblings away.
+        if target is not None:
+            target = _validate_text(target, "memory target")
+        session = _validate_session_id(session_id)
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError(f"invalid metadata {metadata!r} (expected dict or None)")
         base_target = f"builtin:{target or 'memory'}"
-        previous = str((metadata or {}).get("previous_content") or "").strip()
+        previous_raw = (metadata or {}).get("previous_content")
+        if previous_raw is not None and not isinstance(previous_raw, str):
+            raise ValueError(
+                f"invalid previous_content {previous_raw!r} (expected str)"
+            )
+        previous = (previous_raw or "").strip()
         if action in ("add", "patch", "replace"):
             _validate_write("explicit", content)
             raw_content = content if isinstance(content, str) else ""
@@ -730,7 +909,7 @@ class BaseDbBackend(MemrackBackend):
                         content,
                         tags=[action] if action not in ("add",) else None,
                         target_hint=f"{base_target}#{entry_hash}",
-                        session_id=session_id,
+                        session_id=session,
                         source=base_target,
                     )
         if action == "remove":
@@ -750,10 +929,7 @@ class BaseDbBackend(MemrackBackend):
         ).fetchall()
         if rows:
             return {r[0] for r in rows}
-        legacy = _legacy_mirror_owner(target, content)
-        if legacy is not None:
-            return {legacy}
-        return {source if isinstance(source, str) and source else "write"}
+        return _legacy_owners(target, content, source)
 
     def _row_is_owned_by(self, db, row, base_target) -> bool:
         fact_id, target, content, source = row
@@ -765,12 +941,15 @@ class BaseDbBackend(MemrackBackend):
         """Remove by EXACT source-scoped identity first, else contained substring.
 
         Only rows OWNED by `base_target` are candidates; ownership comes from
-        the fact_owners table or a verified legacy `builtin:<src>#<hash8>`
-        identity (never from a caller-chosen target hint alone). A needle that
-        matches nothing owned falls back to a contained substring search scoped
-        to the same source: ONE hit removes that ownership and reports what
-        went; MULTIPLE hits remove NOTHING and return ambiguous candidates.
-        The fact row itself is deleted only when no other owner remains.
+        the fact_owners table or the conservative legacy derivation (never from
+        a caller-chosen target hint alone). Exact identity requires BOTH the
+        content hash (proof that the row holds the needle) AND the owner: a
+        matching target string never qualifies a row whose content differs. A
+        needle that matches nothing owned falls back to a contained substring
+        search scoped to the same source: ONE hit removes that ownership and
+        reports what went; MULTIPLE hits remove NOTHING and return ambiguous
+        candidates. The fact row itself is deleted only when no other owner
+        remains.
         """
         needle = needle.strip() if isinstance(needle, str) else ""
         if not needle:
@@ -787,6 +966,9 @@ class BaseDbBackend(MemrackBackend):
             "SELECT id, target, content, source FROM facts WHERE hash=? OR target=?",
             (needle_hash, precise_target),
         ).fetchall()
+        # Content identity is the proof: a chosen target hint (or an old mirror
+        # target that now belongs to other content) is not evidence by itself.
+        rows = [r for r in rows if _content_hash(r[2]) == needle_hash]
         match = "exact"
         owned = [r for r in rows if self._row_is_owned_by(db, r, base_target)]
         if not owned:
@@ -830,15 +1012,20 @@ class BaseDbBackend(MemrackBackend):
         table_rows = db.execute(
             "SELECT owner FROM fact_owners WHERE fact_id=?", (i,)
         ).fetchall()
+        remaining = owners_before - {base_target}
         if table_rows:
             db.execute(
                 "DELETE FROM fact_owners WHERE fact_id=? AND owner=?",
                 (i, base_target),
             )
-            remaining = owners_before - {base_target}
         else:
-            # directly inserted legacy row: derived mirror identity only
-            remaining = set()
+            # ownerless legacy row: materialize the derived owners that survive
+            # (an ambiguous `write`-sourced row keeps its explicit claim)
+            for owner in sorted(remaining):
+                db.execute(
+                    "INSERT OR IGNORE INTO fact_owners(fact_id, owner) VALUES(?,?)",
+                    (i, owner),
+                )
         if remaining:
             return {
                 "status": "removed",

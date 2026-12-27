@@ -10,11 +10,13 @@ from memrack_core.kernel.paths import (
     PathEscapeError,
     PathLawError,
     ScopePaths,
+    assert_store_fd_current,
     atomic_write_text,
     contained,
     default_hermes_home,
     enforce_mode,
     ensure_dir,
+    open_scope_dirs,
     profile_home,
     read_text,
     safe_name,
@@ -198,3 +200,64 @@ def test_ensure_dir_rejects_file_in_the_way(tmp_path):
     target.write_text("x")
     with pytest.raises(FileExistsError):
         ensure_dir(target)
+
+
+# --- scope chain verification (review r3) ------------------------------------
+
+
+def test_assert_store_fd_current_accepts_untouched_store(tmp_path):
+    sp = scope_paths(tmp_path / "home")
+    fd = open_scope_dirs(sp)
+    try:
+        assert_store_fd_current(fd, sp)
+    finally:
+        os.close(fd)
+
+
+def test_assert_store_fd_current_rejects_symlinked_ancestor(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    sp = scope_paths(home)
+    fd = open_scope_dirs(sp)
+    try:
+        moved = tmp_path / "moved"
+        (home / "plugin-data").rename(moved)
+        (home / "plugin-data").symlink_to(moved, target_is_directory=True)
+        with pytest.raises(PathEscapeError):
+            assert_store_fd_current(fd, sp)
+    finally:
+        os.close(fd)
+
+
+def test_assert_store_fd_current_rejects_replaced_store_dir(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    sp = scope_paths(home)
+    fd = open_scope_dirs(sp)
+    try:
+        store = home / "plugin-data" / "memrack"
+        store.rename(home / "plugin-data" / "saved")
+        store.mkdir()
+        with pytest.raises(PathEscapeError):
+            assert_store_fd_current(fd, sp)
+        store.rmdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        store.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(PathEscapeError):
+            assert_store_fd_current(fd, sp)
+    finally:
+        os.close(fd)
+
+
+def test_assert_store_fd_current_rejects_vanished_store_dir(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    sp = scope_paths(home)
+    fd = open_scope_dirs(sp)
+    try:
+        (home / "plugin-data" / "memrack").rename(tmp_path / "gone")
+        with pytest.raises(PathLawError):
+            assert_store_fd_current(fd, sp)
+    finally:
+        os.close(fd)

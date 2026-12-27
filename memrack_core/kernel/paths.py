@@ -228,19 +228,59 @@ def open_scope_dirs(paths: ScopePaths) -> int:
         os.close(home_fd)
 
 
-def assert_store_fd_current(store_fd: int, paths: ScopePaths) -> None:
-    """Verify the pinned store dir fd still IS the directory at paths.store_dir."""
-    fd_st = os.fstat(store_fd)
+def _open_scope_chain(paths: ScopePaths) -> int:
+    """Open the store dir through a fresh no-follow walk from the home root.
+
+    Never stats the joined path: `os.stat` follows symlinked ancestors, so a
+    directory renamed out of the home and symlinked back would still compare
+    equal by inode. Every component is opened from its parent with
+    O_DIRECTORY|O_NOFOLLOW instead, so a swapped ancestor fails exactly like a
+    swapped store directory.
+    """
+    root = paths.home.expanduser().resolve()
     try:
-        path_st = os.stat(paths.store_dir, follow_symlinks=False)
-    except FileNotFoundError as exc:
-        raise PathLawError(f"scope store dir vanished: {paths.store_dir}") from exc
+        current = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        raise PathLawError(f"cannot stat scope store dir: {exc}") from exc
-    if stat.S_ISLNK(path_st.st_mode) or not stat.S_ISDIR(path_st.st_mode):
+        raise _scope_dir_open_error(str(root), exc) from exc
+    try:
+        for part in Path(STORE_DIRNAME).parts:
+            try:
+                nxt = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current
+                )
+            except FileNotFoundError as exc:
+                raise PathLawError(
+                    f"scope store dir vanished: {paths.store_dir}"
+                ) from exc
+            except OSError as exc:
+                raise _scope_dir_open_error(part, exc) from exc
+            os.close(current)
+            current = nxt
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def assert_store_fd_current(store_fd: int, paths: ScopePaths) -> None:
+    """Verify the pinned store dir fd still IS the store dir reached from home.
+
+    Re-walks every scope component from the resolved home (dir_fd +
+    O_DIRECTORY|O_NOFOLLOW) and compares the final inode with the pinned fd:
+    a renamed/symlinked ancestor (`<home>/plugin-data` moved out and symlinked
+    back) is rejected exactly like a replaced store directory. The joined
+    path is never stat'ed, because path resolution follows ancestor symlinks.
+    """
+    fd_st = os.fstat(store_fd)
+    if not stat.S_ISDIR(fd_st.st_mode):
         raise PathEscapeError(
-            f"scope store path replaced by non-directory: {paths.store_dir}"
+            f"scope store fd is not a directory: {paths.store_dir}"
         )
+    chain_fd = _open_scope_chain(paths)
+    try:
+        path_st = os.fstat(chain_fd)
+    finally:
+        os.close(chain_fd)
     if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
         raise PathEscapeError(
             f"scope store directory changed during open: {paths.store_dir}"

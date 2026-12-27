@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import shutil
 import sqlite3
 import threading
 from pathlib import Path
@@ -176,15 +177,12 @@ def test_write_rejects_unknown_kind(backend):
             backend.write(kind, "some content")
 
 
-def test_write_normalizes_legacy_curation_kind(backend):
-    out = backend.write("curation", "legacy kind fact")
-    assert out["status"] == "stored"
-    conn = sqlite3.connect(str(backend.db_path))
-    try:
-        kind = conn.execute("SELECT kind FROM facts WHERE id=?", (out["id"],)).fetchone()[0]
-    finally:
-        conn.close()
-    assert kind == "curated"
+def test_write_rejects_legacy_curation_kind(backend):
+    # the frozen contract restricts kind to {"explicit", "curated"}: the Flow
+    # layer normalizes legacy "curation" — the backend never sees it.
+    with pytest.raises(ValueError):
+        backend.write("curation", "legacy kind fact")
+    assert _fact_count(backend) == 0
 
 
 def test_write_strips_content_and_hashes_stripped_value(backend):
@@ -656,6 +654,10 @@ def _raw_contents(db_path):
         conn.close()
 
 
+def _fact_count(backend):
+    return len(_raw_contents(backend.db_path))
+
+
 def test_duplicate_write_leaves_no_open_transaction_and_second_writer_succeeds(tmp_path):
     home = str(tmp_path)
     first = BaseDbBackend()
@@ -883,7 +885,11 @@ def test_mirror_remove_respects_global_content_dedupe(backend):
     assert _raw_contents(backend.db_path) == []
 
 
-def test_mirror_remove_finds_legacy_entry_target(backend):
+def test_mirror_remove_legacy_entry_target_keeps_ambiguous_explicit_row(backend):
+    # A legacy row with source='write' and an exact mirror-looking target is
+    # ambiguous (mirror from the first writer generation vs explicit fact with
+    # a chosen hint): conservative ownership keeps `write`, so a mirror remove
+    # retracts only the mirror claim and never deletes the row.
     content = "legacy mirrored entry"
     target = "builtin:memory#" + hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
     conn = sqlite3.connect(str(backend.db_path))
@@ -905,7 +911,13 @@ def test_mirror_remove_finds_legacy_entry_target(backend):
     out = backend.on_memory_write("remove", "memory", content, session_id="S1")
     assert out["status"] == "removed" and out["removed"] == 1
     assert out["match"] == "exact"
-    assert _raw_contents(backend.db_path) == []
+    assert _raw_contents(backend.db_path) == [content]
+    assert backend.get(target)["content"] == content
+    owners = backend._db.execute("SELECT owner FROM fact_owners").fetchall()
+    assert owners == [("write",)]
+    again = backend.on_memory_write("remove", "memory", content, session_id="S1")
+    assert again["status"] == "not_found" and again["removed"] == 0
+    assert backend.get(target)["content"] == content
 
 
 # ── review fix regressions: collision-safe targets ────────────────────────────
@@ -1612,16 +1624,18 @@ def test_legacy_owner_migration_is_idempotent(tmp_path):
         try:
             assert check._db.execute(
                 "SELECT owner FROM fact_owners ORDER BY owner"
-            ).fetchall() == [("builtin:memory",)]
+            ).fetchall() == [("builtin:memory",), ("write",)]
         finally:
             check.shutdown()
 
     reopened = BaseDbBackend()
     reopened.initialize(session_id="S2", hermes_home=home)
     try:
+        # ambiguous legacy row: the mirror claim is retracted, the row survives
         out = reopened.on_memory_write("remove", "memory", content, session_id="S2")
         assert out["status"] == "removed" and out["removed"] == 1
-        assert _raw_contents(reopened.db_path) == []
+        assert _raw_contents(reopened.db_path) == [content]
+        assert reopened.get(target)["content"] == content
     finally:
         reopened.shutdown()
 
@@ -1672,9 +1686,9 @@ def test_pointer_targets_stay_stable_after_future_inserts(backend):
     assert backend.get(special_target)["content"] == "first -> loc"
     assert backend.get(second_target)["content"] == "second -> loc"
     assert backend.get(third_hit["target"])["content"] == "third -> loc#1"
-    # legacy target emitted by the previous target scheme still resolves to first
-    legacy = backend.get("pointer:loc#1")
-    assert legacy is not None and legacy["content"] == "first -> loc"
+    # `pointer:loc#1` is a genuinely conflicting legacy alias (row id 1 at
+    # `loc` vs the `loc#1` location): never silently the wrong row.
+    assert backend.get("pointer:loc#1") is None
 
 
 def test_pointer_targets_survive_reopen_and_reserved_locations(tmp_path):
@@ -1837,3 +1851,695 @@ def test_huge_numeric_limits_raise_value_error(backend):
     with pytest.raises(ValueError):
         backend.get("pointer:#" + "9" * 40)
     assert backend.touch([10**40]) == 0
+
+
+# ── review r3 regressions: predecessor-generated fixtures ─────────────────────
+
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
+
+_LEGACY_CHOSEN = "legacy explicit chosen mirror hint"
+_LEGACY_OTHER = "legacy explicit other hint"
+_LEGACY_PLAIN = "legacy plain explicit entry"
+_LEGACY_MIRROR = "legacy mirrored memory entry"
+_LEGACY_ARCHIVE = "legacy archive mirror entry"
+
+
+def _sha8(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def _content_hash(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _install_fixture(tmp_path, name):
+    """Copy a predecessor-generated store (real old-backend output) into a home."""
+    home = tmp_path / "home"
+    store = home / "plugin-data" / "memrack"
+    store.mkdir(parents=True)
+    shutil.copyfile(FIXTURE_DIR / name, store / "memrack.db")
+    return home
+
+
+def _open_home(home):
+    b = BaseDbBackend()
+    b.initialize(session_id="UPGRADE", hermes_home=str(home))
+    return b
+
+
+def _owners(backend, fact_id):
+    rows = backend._db.execute(
+        "SELECT owner FROM fact_owners WHERE fact_id=? ORDER BY owner", (fact_id,)
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def _stored_row(db_path, content):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            "SELECT id, content, target, source, hash FROM facts WHERE content=?",
+            (content,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+# ── review r3 regressions: legacy owner migration (conservative) ─────────────
+
+
+def test_predecessor_explicit_mirror_hint_row_survives_upgrade_and_mirror_remove(
+    tmp_path,
+):
+    home = _install_fixture(tmp_path, "predecessor_c0d518_facts.db")
+    target = "builtin:memory#" + _sha8(_LEGACY_CHOSEN)
+    b = _open_home(home)
+    try:
+        # conservative: explicit `write` owner AND the mirror claim
+        assert _owners(b, 1) == {"write", "builtin:memory"}
+        out = b.on_memory_write("remove", "memory", _LEGACY_CHOSEN, session_id="S2")
+        assert out["removed"] == 1
+        got = b.get(target)
+        assert got is not None and got["content"] == _LEGACY_CHOSEN
+        hits = b.search(_LEGACY_CHOSEN, "fts", 5)
+        assert hits[0]["content"] == _LEGACY_CHOSEN
+    finally:
+        b.shutdown()
+
+    reopened = _open_home(home)
+    try:
+        got = reopened.get(target)
+        assert got is not None and got["content"] == _LEGACY_CHOSEN
+        assert _owners(reopened, 1) == {"write"}
+        again = reopened.on_memory_write(
+            "remove", "memory", _LEGACY_CHOSEN, session_id="S3"
+        )
+        assert again["status"] == "not_found" and again["removed"] == 0
+        assert reopened.get(target)["content"] == _LEGACY_CHOSEN
+    finally:
+        reopened.shutdown()
+
+
+def test_predecessor_mirror_sourced_rows_keep_exact_mirror_owner(tmp_path):
+    home = _install_fixture(tmp_path, "predecessor_c0d518_facts.db")
+    b = _open_home(home)
+    try:
+        assert _owners(b, 4) == {"builtin:memory"}
+        assert _owners(b, 5) == {"builtin:memory#archive"}
+        assert _owners(b, 2) == {"write"}  # hint for a needle that is not the content
+        assert _owners(b, 3) == {"write"}
+        out = b.on_memory_write("remove", "memory", _LEGACY_MIRROR, session_id="S2")
+        assert out["status"] == "removed" and out["removed"] == 1
+        assert _LEGACY_MIRROR not in _raw_contents(b.db_path)
+        wrong_source = b.on_memory_write(
+            "remove", "memory", _LEGACY_ARCHIVE, session_id="S2"
+        )
+        assert wrong_source["status"] == "not_found"
+        archive = b.on_memory_write(
+            "remove", "memory#archive", _LEGACY_ARCHIVE, session_id="S2"
+        )
+        assert archive["status"] == "removed" and archive["removed"] == 1
+        assert _LEGACY_ARCHIVE not in _raw_contents(b.db_path)
+        # explicit rows (including the chosen-hint one) stay untouched
+        assert sorted(_raw_contents(b.db_path)) == sorted(
+            [_LEGACY_CHOSEN, _LEGACY_OTHER, _LEGACY_PLAIN]
+        )
+    finally:
+        b.shutdown()
+
+
+def test_predecessor_v1_mirror_rows_are_preserved_conservatively(tmp_path):
+    home = _install_fixture(tmp_path, "predecessor_v1_facts.db")
+    b = _open_home(home)
+    try:
+        # v1 wrote mirror entries through write(): source='write' + mirror target.
+        # They are indistinguishable from explicit facts with a chosen hint.
+        assert _owners(b, 1) == {"write", "builtin:memory"}
+        assert _owners(b, 2) == {"write"}
+        assert _owners(b, 3) == {"write", "builtin:memory"}
+        out = b.on_memory_write(
+            "remove", "memory", "v1 mirrored memory entry", session_id="S2"
+        )
+        assert out["status"] == "removed" and out["removed"] == 1
+        assert "v1 mirrored memory entry" in _raw_contents(b.db_path)
+        hits = b.search("v1 mirrored memory entry", "fts", 5)
+        assert hits[0]["content"] == "v1 mirrored memory entry"
+    finally:
+        b.shutdown()
+    reopened = _open_home(home)
+    try:
+        assert _owners(reopened, 1) == {"write"}
+        hits = reopened.search("v1 mirrored memory entry", "fts", 5)
+        assert hits[0]["content"] == "v1 mirrored memory entry"
+    finally:
+        reopened.shutdown()
+
+
+def test_predecessor_migration_is_idempotent_and_conservative(tmp_path):
+    home = _install_fixture(tmp_path, "predecessor_c0d518_facts.db")
+    snapshots = []
+    for _ in range(2):
+        b = _open_home(home)
+        try:
+            snapshots.append(
+                b._db.execute(
+                    "SELECT fact_id, owner FROM fact_owners ORDER BY fact_id, owner"
+                ).fetchall()
+            )
+            write_ids = [
+                r[0]
+                for r in b._db.execute(
+                    "SELECT id FROM facts WHERE source='write'"
+                ).fetchall()
+            ]
+            assert write_ids
+            for fact_id in write_ids:
+                assert "write" in _owners(b, fact_id)
+        finally:
+            b.shutdown()
+    assert snapshots[0] == snapshots[1]
+    assert snapshots[0] == [
+        (1, "builtin:memory"),
+        (1, "write"),
+        (2, "write"),
+        (3, "write"),
+        (4, "builtin:memory"),
+        (5, "builtin:memory#archive"),
+    ]
+
+
+# ── review r3 regressions: content identity + owner together ──────────────────
+
+
+def test_mirror_remove_needle_never_drops_owner_of_unrelated_target_row(backend):
+    needle = "never existed"
+    hint = "builtin:memory#" + _sha8(needle)
+    row = backend.write("explicit", "unrelated", target_hint=hint)
+    assert row["target"] == hint
+    dup = backend.on_memory_write("add", "memory", "unrelated", session_id="S1")
+    assert dup["status"] == "duplicate" and dup["target"] == hint
+    assert _owners(backend, row["id"]) == {"write", "builtin:memory"}
+    out = backend.on_memory_write("remove", "memory", needle, session_id="S1")
+    assert out["status"] == "not_found" and out["removed"] == 0
+    assert _owners(backend, row["id"]) == {"write", "builtin:memory"}
+    stored = _stored_row(backend.db_path, "unrelated")
+    assert stored is not None
+    assert stored[2] == hint and stored[4] == _content_hash("unrelated")
+    got = backend.get(hint)
+    assert got is not None and got["content"] == "unrelated"
+    assert [h["content"] for h in backend.search("unrelated", "fts", 5)] == ["unrelated"]
+
+
+def test_mirror_remove_needle_never_deletes_last_owner_unrelated_row(tmp_path):
+    home = tmp_path / "home"
+    b = BaseDbBackend()
+    b.initialize(session_id="S1", hermes_home=str(home))
+    needle = "never existed"
+    hint = "builtin:memory#" + _sha8(needle)
+    content = "unrelated last-owner content"
+    conn = sqlite3.connect(str(b.db_path))
+    try:
+        cur = conn.execute(
+            "INSERT INTO facts(ts, kind, content, target, source, session_id, hash, hits, meta)"
+            " VALUES(?,?,?,?,?,?,?,0,?)",
+            (
+                utc_now_iso(), "explicit", content, hint, "builtin:memory", "S1",
+                _content_hash(content), "{}",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO facts_fts(rowid, content) VALUES(?, ?)", (cur.lastrowid, content)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        # ownerless row (no fact_owners entry): derived conservative owners
+        out = b.on_memory_write("remove", "memory", needle, session_id="S1")
+        assert out["status"] == "not_found" and out["removed"] == 0
+        assert [h["content"] for h in b.search("unrelated last-owner", "fts", 5)] == [
+            content
+        ]
+        # patch/replace driven by the same wrong needle does not delete it either
+        for action in ("patch", "replace"):
+            res = b.on_memory_write(
+                action, "memory", f"replacement text {action}",
+                metadata={"previous_content": needle}, session_id="S1",
+            )
+            assert res["status"] == "stored", res
+        assert [h["content"] for h in b.search("unrelated last-owner", "fts", 5)] == [
+            content
+        ]
+    finally:
+        b.shutdown()
+
+    reopened = BaseDbBackend()
+    reopened.initialize(session_id="S2", hermes_home=str(home))
+    try:
+        assert _owners(reopened, 1) == {"builtin:memory"}
+        out = reopened.on_memory_write("remove", "memory", needle, session_id="S2")
+        assert out["status"] == "not_found" and out["removed"] == 0
+        assert [
+            h["content"] for h in reopened.search("unrelated last-owner", "fts", 5)
+        ] == [content]
+    finally:
+        reopened.shutdown()
+
+
+@pytest.mark.parametrize("action", ["patch", "replace"])
+def test_mirror_patch_with_missing_needle_keeps_explicit_hint_row_owners(backend, action):
+    needle = "never existed"
+    hint = "builtin:memory#" + _sha8(needle)
+    row = backend.write("explicit", "unrelated explicit holder", target_hint=hint)
+    backend.on_memory_write("add", "memory", "unrelated explicit holder", session_id="S1")
+    assert _owners(backend, row["id"]) == {"write", "builtin:memory"}
+    out = backend.on_memory_write(
+        action, "memory", "new mirror entry text",
+        metadata={"previous_content": needle}, session_id="S1",
+    )
+    assert out["status"] == "stored"
+    assert _owners(backend, row["id"]) == {"write", "builtin:memory"}
+    assert backend.get(hint)["content"] == "unrelated explicit holder"
+    assert "new mirror entry text" in _raw_contents(backend.db_path)
+    # the real content needle retracts only the mirror claim, row stays
+    out2 = backend.on_memory_write(
+        action, "memory", "second mirror entry text",
+        metadata={"previous_content": "unrelated explicit holder"}, session_id="S1",
+    )
+    assert out2["status"] == "stored"
+    assert _owners(backend, row["id"]) == {"write"}
+    assert backend.get(hint)["content"] == "unrelated explicit holder"
+    assert "second mirror entry text" in _raw_contents(backend.db_path)
+
+
+# ── review r3 regressions: legacy pointer alias ambiguity ─────────────────────
+
+
+def test_predecessor_pointer_aliases_never_misroute(tmp_path):
+    home = _install_fixture(tmp_path, "predecessor_c0d518_pointers.db")
+    b = _open_home(home)
+    try:
+        special = b.search("special", "pointers", 10)[0]
+        assert special["target"] == "pointer:#2"
+        assert b.get("pointer:#2")["content"] == "special -> loc#1"
+        first = b.search("first", "pointers", 10)[0]
+        assert first["target"] == "pointer:loc"
+        assert b.get("pointer:loc")["content"] == "first -> loc"
+        # `pointer:loc#1` was emitted for the `loc#1` location, while the old
+        # duplicate scheme also emitted it for row id 1 at `loc`: conflicting.
+        assert b.get("pointer:loc#1") is None
+        # `pointer:#1` was the legacy bare form of location `#1` while a fresh
+        # canonical `#1` names row id 1: conflicting as well.
+        assert b.get("pointer:#1") is None
+        # unambiguous legacy id-suffixed targets still resolve
+        assert b.get("pointer:dup#4")["content"] == "dupA -> dup"
+        assert b.get("pointer:dup#5")["content"] == "dupB -> dup"
+        # every emitted pointer target resolves to exactly its own row
+        for query in ("loc", "dup", "alpha", "doc"):
+            hits = b.search(query, "pointers", 10)
+            assert hits
+            for hit in hits:
+                got = b.get(hit["target"])
+                assert got is not None and got["content"] == hit["content"]
+    finally:
+        b.shutdown()
+
+
+def test_predecessor_pointer_store_aliases_after_future_inserts_and_reopen(tmp_path):
+    home = _install_fixture(tmp_path, "predecessor_c0d518_pointers.db")
+    b = _open_home(home)
+    try:
+        emitted = {
+            h["target"]: h["content"]
+            for q in ("loc", "dup", "alpha", "doc")
+            for h in b.search(q, "pointers", 10)
+        }
+        b.write_pointer("later", "loc")
+        b.write_pointer("clash", "dup#4")
+        assert b.get("pointer:loc#1") is None
+        assert b.get("pointer:dup#4") is None  # now also matches location `dup#4`
+        for target, content in emitted.items():
+            assert b.get(target)["content"] == content
+        later = b.search("later", "pointers", 10)[0]
+        assert later["target"] == "pointer:#7"
+        assert b.get(later["target"])["content"] == "later -> loc"
+        clash = b.search("clash", "pointers", 10)[0]
+        assert clash["target"] == "pointer:#8"
+        assert b.get(clash["target"])["content"] == "clash -> dup#4"
+    finally:
+        b.shutdown()
+    reopened = _open_home(home)
+    try:
+        for target, content in emitted.items():
+            assert reopened.get(target)["content"] == content
+        assert reopened.get("pointer:loc#1") is None
+        assert reopened.get("pointer:dup#4") is None
+        assert reopened.get("pointer:#7")["content"] == "later -> loc"
+        assert reopened.get("pointer:#8")["content"] == "clash -> dup#4"
+    finally:
+        reopened.shutdown()
+
+
+def test_canonical_pointer_target_wins_over_legacy_bare_location(backend):
+    backend.write_pointer("canon", "loc#1")  # row 1 -> canonical pointer:#1
+    backend.write_pointer("hashloc", "#1")  # row 2 -> canonical pointer:#2
+    assert backend.search("canon", "pointers", 10)[0]["target"] == "pointer:#1"
+    # the currently emitted canonical target always round-trips to its own row
+    assert backend.get("pointer:#1")["content"] == "canon -> loc#1"
+    assert backend.get("pointer:#2")["content"] == "hashloc -> #1"
+
+
+def test_conflicting_pointer_alias_without_current_emitter_returns_none(backend):
+    backend.write_pointer("plain", "loc")  # row 1 -> pointer:loc (bare form)
+    backend.write_pointer("hashloc", "#1")  # row 2 -> canonical pointer:#2
+    assert backend.get("pointer:loc")["content"] == "plain -> loc"
+    assert backend.get("pointer:#2")["content"] == "hashloc -> #1"
+    # `pointer:#1` could name row id 1 or the legacy bare location `#1`
+    assert backend.get("pointer:#1") is None
+
+
+# ── review r3 regressions: scope containment at every ancestor + window ───────
+
+
+def test_initialize_rejects_ancestor_swap_after_validation_before_open(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    store = home / "plugin-data" / "memrack"
+    store.mkdir(parents=True)
+    moved = tmp_path / "moved"
+    real_assert = base_db_module.assert_scope_contained
+
+    def _swap_then_assert(paths):
+        real_assert(paths)
+        if (home / "plugin-data").is_dir() and not (home / "plugin-data").is_symlink():
+            (home / "plugin-data").rename(moved)
+            (home / "plugin-data").symlink_to(moved, target_is_directory=True)
+
+    monkeypatch.setattr(base_db_module, "assert_scope_contained", _swap_then_assert)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    assert list(moved.rglob("memrack.db*")) == []
+
+
+def test_initialize_rejects_ancestor_swap_between_open_and_connect(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    moved = tmp_path / "moved"
+    real_open = base_db_module.open_scope_dirs
+
+    def _open_then_swap(paths):
+        fd = real_open(paths)
+        (home / "plugin-data").rename(moved)
+        (home / "plugin-data").symlink_to(moved, target_is_directory=True)
+        return fd
+
+    monkeypatch.setattr(base_db_module, "open_scope_dirs", _open_then_swap)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    assert list(moved.rglob("memrack.db*")) == []
+
+
+def test_initialize_rejects_ancestor_swap_during_connect_without_residue(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    moved = tmp_path / "moved"
+    real_connect = sqlite3.connect
+
+    def _swap_connect(*args, **kwargs):
+        (home / "plugin-data").rename(moved)
+        (home / "plugin-data").symlink_to(moved, target_is_directory=True)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(base_db_module.sqlite3, "connect", _swap_connect)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    assert (home / "plugin-data").is_symlink()
+    # fail closed: even the empty database file sqlite created is removed
+    assert list(moved.rglob("memrack.db*")) == []
+    with pytest.raises(RuntimeError):
+        b.write("explicit", "never published")
+
+
+def test_initialize_rejects_ancestor_swap_during_schema_before_publish(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    moved = tmp_path / "moved"
+    b = BaseDbBackend()
+    orig_migrate = b._migrate_fact_owners
+
+    def _swap_then_migrate(conn):
+        (home / "plugin-data").rename(moved)
+        (home / "plugin-data").symlink_to(moved, target_is_directory=True)
+        orig_migrate(conn)
+
+    monkeypatch.setattr(b, "_migrate_fact_owners", _swap_then_migrate)
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    # the freshly created store (schema + wal/shm) is discarded, not left behind
+    assert list(moved.rglob("memrack.db*")) == []
+
+
+def test_initialize_rejects_store_dir_swap_during_connect_without_residue(
+    tmp_path, monkeypatch
+):
+    home = tmp_path / "home"
+    outside = tmp_path / "outside"
+    home.mkdir()
+    outside.mkdir()
+    store = home / "plugin-data" / "memrack"
+    backup = home / "plugin-data" / "saved"
+    real_connect = sqlite3.connect
+
+    def _swap_connect(*args, **kwargs):
+        if store.is_dir() and not store.is_symlink() and not backup.exists():
+            store.rename(backup)
+            store.symlink_to(outside, target_is_directory=True)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(base_db_module.sqlite3, "connect", _swap_connect)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S1", hermes_home=str(home))
+    _assert_unpublished(b)
+    assert list(outside.iterdir()) == []
+    # the database file sqlite created under the renamed store is cleaned up
+    assert list(backup.rglob("memrack.db*")) == []
+
+
+def test_ancestor_swap_during_connect_keeps_existing_store_data(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    seed = BaseDbBackend()
+    seed.initialize(session_id="S1", hermes_home=str(home))
+    try:
+        seed.write("explicit", "existing fact before swap")
+    finally:
+        seed.shutdown()
+    moved = tmp_path / "moved"
+    real_connect = sqlite3.connect
+
+    def _swap_connect(*args, **kwargs):
+        if (home / "plugin-data").is_dir() and not (home / "plugin-data").is_symlink():
+            (home / "plugin-data").rename(moved)
+            (home / "plugin-data").symlink_to(moved, target_is_directory=True)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(base_db_module.sqlite3, "connect", _swap_connect)
+    b = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        b.initialize(session_id="S2", hermes_home=str(home))
+    _assert_unpublished(b)
+    existing = moved / "memrack" / "memrack.db"
+    assert existing.is_file()
+    assert _raw_contents(existing) == ["existing fact before swap"]
+
+
+def test_swapped_ancestor_after_publish_never_redirects_writes(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    b = BaseDbBackend()
+    b.initialize(session_id="S1", hermes_home=str(home))
+    moved = tmp_path / "moved"
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (home / "plugin-data").rename(moved)
+    (home / "plugin-data").symlink_to(fresh, target_is_directory=True)
+    try:
+        out = b.write("explicit", "after publish fact")
+        assert out["status"] == "stored"
+        # the live connection keeps its validated inode: the symlinked target
+        # never receives a single byte
+        assert list(fresh.iterdir()) == []
+        assert list(moved.rglob("memrack.db"))
+    finally:
+        b.shutdown()
+    # a fresh initialize through the swapped chain fails closed
+    other = BaseDbBackend()
+    with pytest.raises(PathLawError):
+        other.initialize(session_id="S2", hermes_home=str(home))
+    _assert_unpublished(other)
+
+
+# ── review r3 regressions: literal read-your-write when MATCH fails ───────────
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "content:\x00",
+        'content:"\x00',
+        "content:alpha\x00beta",
+        "\x00",
+        "content:(\x00",
+        '"\x00',
+        "NEAR(\x00",
+    ],
+)
+def test_literal_nul_content_is_read_your_write(backend, content):
+    out = backend.write("explicit", content)
+    assert out["status"] == "stored"
+    assert [h["content"] for h in backend.search(content, "fts", 1)] == [content]
+    hits = backend.search(content, "fts", 5)
+    assert hits and hits[0]["content"] == content
+    assert hits[0]["target"] == out["target"]
+    assert backend.get(out["target"])["content"] == content
+
+
+def test_literal_nul_ryw_ranks_exact_match_first(backend):
+    target_content = "content:\x00"
+    out = backend.write("explicit", target_content)
+    backend.write("explicit", "content:\x00 plus competitor")
+    hits = backend.search(target_content, "fts", 1)
+    assert [h["content"] for h in hits] == [target_content]
+    assert hits[0]["target"] == out["target"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "content:(",
+        'content:"',
+        "content:^",
+        "NEAR(",
+        "content:OR",
+        'content:"unterminated',
+        "content:-",
+        "alpha:",
+    ],
+)
+def test_malformed_fts_syntax_content_is_read_your_write(backend, content):
+    out = backend.write("explicit", content)
+    assert out["status"] == "stored"
+    assert [h["content"] for h in backend.search(content, "fts", 1)] == [content]
+    assert [h["content"] for h in backend.search(content, "fts", 5)][0] == content
+
+
+# ── review r3 regressions: frozen write contract validation ───────────────────
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["curation", "note", "", None, 7, ["explicit"], {"k": "x"}, True, b"explicit"],
+)
+def test_write_rejects_every_kind_outside_contract(backend, kind):
+    with pytest.raises(ValueError):
+        backend.write(kind, "valid content")
+    assert _fact_count(backend) == 0
+
+
+@pytest.mark.parametrize(
+    "hint", [123, 1.5, ["x"], {"a": 1}, ("x",), b"x", True]
+)
+def test_write_rejects_non_string_target_hint(backend, hint):
+    with pytest.raises(ValueError):
+        backend.write("explicit", "hint validation fact", target_hint=hint)
+    assert _fact_count(backend) == 0
+
+
+@pytest.mark.parametrize("bad_session", [["x"], {"s": 1}, 7, b"x", 1.5, True])
+def test_write_rejects_non_string_session_id(backend, bad_session):
+    with pytest.raises(ValueError):
+        backend.write("explicit", "session validation fact", session_id=bad_session)
+    assert _fact_count(backend) == 0
+
+
+@pytest.mark.parametrize("mode", ["fts", "pointers"])
+@pytest.mark.parametrize("bad_session", [["x"], {"s": 1}, 7, b"x"])
+def test_search_rejects_non_string_session_id(backend, mode, bad_session):
+    backend.write("explicit", "alpha fact")
+    backend.write_pointer("Alpha", "~/wiki/alpha.md")
+    with pytest.raises(ValueError):
+        backend.search("alpha", mode, 5, session_id=bad_session)
+
+
+def test_write_rejects_surrogate_content_without_side_effects(backend):
+    with pytest.raises(ValueError):
+        backend.write("explicit", "\ud800")
+    assert _fact_count(backend) == 0
+
+
+def test_write_rejects_surrogate_session_and_hint(backend):
+    with pytest.raises(ValueError):
+        backend.write("explicit", "unicode session fact", session_id="\ud800")
+    with pytest.raises(ValueError):
+        backend.write("explicit", "unicode hint fact", target_hint="\ud800")
+    assert _fact_count(backend) == 0
+
+
+def test_write_accepts_unicode_content_and_session(backend):
+    out = backend.write("explicit", "Grüße 🙂 日本語", session_id="séance-🙂")
+    assert out["status"] == "stored"
+    got = backend.get(out["target"])
+    assert got["content"] == "Grüße 🙂 日本語"
+
+
+def test_write_accepts_none_and_blank_target_hint(backend):
+    a = backend.write("explicit", "hint none fact", target_hint=None)
+    assert a["target"] == f"base-db:{a['id']}"
+    b = backend.write("explicit", "hint blank fact", target_hint="  ")
+    assert b["target"] == f"base-db:{b['id']}"
+
+
+def test_mirror_rejects_invalid_arguments_without_side_effects(backend):
+    with pytest.raises(ValueError):
+        backend.on_memory_write(
+            "add", "memory", "mirror invalid session", session_id=["x"]
+        )
+    with pytest.raises(ValueError):
+        backend.on_memory_write(
+            "remove", "memory", "mirror invalid session remove", session_id=["x"]
+        )
+    with pytest.raises(ValueError):
+        backend.on_memory_write("add", ["memory"], "mirror invalid target", session_id="S1")
+    with pytest.raises(ValueError):
+        backend.on_memory_write(
+            "patch", "memory", "x", metadata=["prev"], session_id="S1"
+        )
+    with pytest.raises(ValueError):
+        backend.on_memory_write(
+            "patch", "memory", "x", metadata={"previous_content": ["prev"]},
+            session_id="S1",
+        )
+    with pytest.raises(ValueError):
+        backend.on_memory_write("add", "memory", "\ud800", session_id="S1")
+    assert _fact_count(backend) == 0
+
+
+def test_touch_rejects_non_iterable_ids(backend):
+    for bad in (None, 5, "7", b"1"):
+        with pytest.raises(ValueError):
+            backend.touch(bad)
