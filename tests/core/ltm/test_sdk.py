@@ -155,6 +155,11 @@ def test_ltm_imports_only_stdlib_and_core_no_legacy_no_print():
                     assert top not in {"agent", "plugins"}, f"{f}: forbidden import {alias.name}"
                     assert not top.startswith("hermes"), f"{f}: hermes import {alias.name}"
                     assert top in allowed, f"{f}: non-stdlib/core import {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.level > 0 and node.module:
+                top = node.module.split(".")[0]
+                assert top not in legacy, f"{f}: legacy relative import {node.module}"
+                assert top not in {"agent", "plugins"}, f"{f}: forbidden relative import {node.module}"
+                assert not top.startswith("hermes"), f"{f}: hermes relative import {node.module}"
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 top = node.module.split(".")[0]
                 assert top not in legacy, f"{f}: legacy import {node.module}"
@@ -162,4 +167,25 @@ def test_ltm_imports_only_stdlib_and_core_no_legacy_no_print():
                 assert not top.startswith("hermes"), f"{f}: hermes import {node.module}"
                 assert top in allowed, f"{f}: non-stdlib/core import {node.module}"
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                assert node.func.id != "print", f"{f}: print() call"
+                assert node.func.id not in {"print", "__import__"}, f"{f}: {node.func.id}() call"
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                # dynamic imports and qualified prints: static string args are checked,
+                # non-constant args are a documented limit of the AST gate
+                if node.func.attr in {"import_module", "__import__"} and node.args:
+                    arg = node.args[0]
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        top = arg.value.split(".")[0]
+                        assert top not in legacy | {"agent", "plugins"}, f"{f}: dynamic import {arg.value}"
+                        assert not top.startswith("hermes"), f"{f}: dynamic import {arg.value}"
+                        assert top in allowed, f"{f}: dynamic import {arg.value}"
+                if node.func.attr == "print":
+                    value = node.func.value
+                    if isinstance(value, ast.Name) and value.id in {"builtins", "__builtins__"}:
+                        raise AssertionError(f"{f}: qualified print() call")
+
+
+def test_fts_columns_iterator_is_not_drained_twice():
+    out = fts_match_tokens("hello:x", columns=iter(("subject", "location")))
+    assert out == 'subject:("hello" "x") OR location:("hello" "x")'
+    # real column prefix with an iterator: also not drained (passthrough)
+    assert fts_match_tokens("subject:relay", columns=iter(("subject",))) == "subject:relay" 

@@ -31,23 +31,29 @@ _TOKEN_SPLIT_RE = re.compile(r"\W+")
 
 
 def fts_match_tokens(query, *, columns=None) -> str:
-    """Build a safe fts5 MATCH fragment.
+    """Build a safe fts5 MATCH fragment (`columns`: Iterable[str] | None).
+
+    Note: `columns` is materialized to a tuple once, so generators/iterators
+    behave exactly like tuples/lists (deliberate hardening over the old SDK).
 
     Tokens are quoted individually (hyphen/colon safe), implicit AND over
     tokens; with `columns`, emits column-qualified OR per column. Advanced
     passthrough only for a real leading `word:` naming one of `columns` —
     stray colons (times 10:30, URLs http://x) are quoted, never raw.
     """
+    # columns is an Iterable[str] — materialize once (generators must not be drained
+    # twice: prefix check and OR output read the same tuple)
+    cols = tuple(columns) if columns else ()
     text = (query or "").strip().replace('"', "")
     prefix = _COLUMN_PREFIX_RE.match(text)
-    if prefix and columns and prefix.group(1) in tuple(columns):
+    if prefix and cols and prefix.group(1) in cols:
         return text
     tokens = [t for t in _TOKEN_SPLIT_RE.split(text) if t]
     if not tokens:
         return ""
     quoted = [f'"{t}"' for t in tokens]
-    if columns:
-        return " OR ".join(f"{c}:({' '.join(quoted)})" for c in columns)
+    if cols:
+        return " OR ".join(f"{c}:({' '.join(quoted)})" for c in cols)
     return " ".join(quoted)
 
 
