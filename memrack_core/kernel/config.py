@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Mapping
@@ -86,11 +87,16 @@ class Config:
             "wm": _section_to_dict(self.wm),
         }
         for key in sorted(self.unknown):
-            _place_unknown(data, key, self.unknown[key])
+            _place_unknown(data, key, _json_value(self.unknown[key]))
         return data
 
     def to_json(self) -> str:
-        return json.dumps(self.as_dict(), indent=2, ensure_ascii=False) + "\n"
+        data = self.as_dict()
+        try:
+            text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+        except ValueError as exc:
+            raise ConfigError(f"config contains a non-finite number: {exc}") from exc
+        return text + "\n"
 
 
 def default_config() -> Config:
@@ -156,8 +162,7 @@ def save_patch(home: str | Path, patch: Mapping[str, Any]) -> Config:
             if not isinstance(section, dict):
                 section = {}
                 merged[key] = section
-            for name, item in value.items():
-                section[name] = item
+            _deep_merge(section, value)
         elif key in kk["top"]:
             merged[key] = value
         elif key in kk["ltm"]:
@@ -165,10 +170,29 @@ def save_patch(home: str | Path, patch: Mapping[str, Any]) -> Config:
         elif key in kk["wm"]:
             merged["wm"][key] = value
         else:
-            merged[key] = value
+            existing = merged.get(key)
+            if isinstance(value, Mapping) and isinstance(existing, dict):
+                _deep_merge(existing, value)
+            elif isinstance(value, Mapping):
+                merged[key] = _deep_merge({}, value)
+            else:
+                merged[key] = value
     new_cfg = _parse_config_dict(merged, cfg.path, strict=True)
     save_config(home, new_cfg)
     return new_cfg
+
+
+def _deep_merge(base: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    for key, value in patch.items():
+        if isinstance(value, Mapping):
+            existing = base.get(key)
+            if isinstance(existing, dict):
+                _deep_merge(existing, value)
+            else:
+                base[key] = _deep_merge({}, value)
+        else:
+            base[key] = value
+    return base
 
 
 # --- parsing and validation ---------------------------------------------------
@@ -230,7 +254,7 @@ def _parse_config_dict(data: Mapping[str, Any], path: Path | None, *, strict: bo
 
     cfg.ltm = ltm
     cfg.wm = wm
-    _collect_unknown(data, ltm_data, wm_data, cfg)
+    _collect_unknown(data, ltm_data, wm_data, cfg, strict=strict)
     return cfg
 
 
@@ -394,6 +418,8 @@ def _collect_unknown(
     ltm_data: Mapping[str, Any],
     wm_data: Mapping[str, Any],
     cfg: Config,
+    *,
+    strict: bool = False,
 ) -> None:
     kk = known_keys()
     top_known = set(kk["top"]) | {"ltm", "wm"}
@@ -402,9 +428,15 @@ def _collect_unknown(
         if key in top_known:
             continue
         if isinstance(value, Mapping):
-            _flatten(key, value, entries)
+            _flatten(_escape_unknown_segment(key), value, entries)
         else:
-            entries.append((key, value))
+            # A literal top-level key starting with a known scalar field name cannot be a
+            # nested unknown path (schema/log_level are scalars), so keep it readable.
+            if _literal_top_unknown_key(key):
+                path = key
+            else:
+                path = _escape_unknown_segment(key)
+            entries.append((path, value))
     for section, section_data in (("ltm", ltm_data), ("wm", wm_data)):
         known = set(kk[section])
         for key, value in section_data.items():
@@ -412,14 +444,20 @@ def _collect_unknown(
                 continue
             if section == "ltm" and key == "session_buffer":
                 continue
+            prefix = f"{section}.{_escape_unknown_segment(key)}"
             if isinstance(value, Mapping):
-                _flatten(f"{section}.{key}", value, entries)
+                _flatten(prefix, value, entries)
             else:
-                entries.append((f"{section}.{key}", value))
+                entries.append((prefix, value))
     total = len(entries)
     unknown: dict[str, Any] = {}
     reported = 0
     for dotted, value in entries[:MAX_UNKNOWN]:
+        if not _is_finite_json(value):
+            if strict:
+                raise ConfigError(f"unknown config key {dotted!r}: non-finite number")
+            cfg.warnings.append(f"unknown config key {dotted!r}: non-finite number (dropped)")
+            continue
         unknown[dotted] = value
         if reported < _MAX_UNKNOWN_WARNINGS:
             cfg.warnings.append(f"unknown config key {dotted} (preserved)")
@@ -435,12 +473,46 @@ def _collect_unknown(
     cfg.unknown = unknown
 
 
+def _escape_unknown_segment(segment: Any) -> str:
+    text = str(segment)
+    return text.replace("\\", "\\\\").replace(".", "\\.")
+
+
+def _literal_top_unknown_key(key: str) -> bool:
+    return key.startswith("schema.") or key.startswith("log_level.")
+
+
+def _split_unknown_path(dotted: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    index = 0
+    length = len(dotted)
+    while index < length:
+        char = dotted[index]
+        if char == "\\":
+            if index + 1 < length:
+                buf.append(dotted[index + 1])
+                index += 2
+            else:
+                buf.append("\\")
+                index += 1
+        elif char == ".":
+            parts.append("".join(buf))
+            buf = []
+            index += 1
+        else:
+            buf.append(char)
+            index += 1
+    parts.append("".join(buf))
+    return parts
+
+
 def _flatten(prefix: str, value: Mapping[str, Any], out: list[tuple[str, Any]]) -> None:
     if not value:
         out.append((prefix, {}))
         return
     for key, item in value.items():
-        dotted = f"{prefix}.{key}"
+        dotted = f"{prefix}.{_escape_unknown_segment(key)}"
         if isinstance(item, Mapping):
             _flatten(dotted, item, out)
         else:
@@ -448,6 +520,17 @@ def _flatten(prefix: str, value: Mapping[str, Any], out: list[tuple[str, Any]]) 
 
 
 # --- JSON backing forms -------------------------------------------------------
+
+
+def _is_finite_json(value: Any) -> bool:
+    """True when ``value`` can be written with ``json.dumps(..., allow_nan=False)``."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, (list, tuple)):
+        return all(_is_finite_json(item) for item in value)
+    if isinstance(value, Mapping):
+        return all(_is_finite_json(item) for item in value.values())
+    return True
 
 
 def _json_value(value: Any) -> Any:
@@ -463,15 +546,26 @@ def _section_to_dict(section: Any) -> dict[str, Any]:
 
 
 def _place_unknown(data: dict[str, Any], dotted: str, value: Any) -> None:
-    parts = dotted.split(".")
+    if _literal_top_unknown_key(dotted):
+        parts = [dotted]
+    else:
+        parts = _split_unknown_path(dotted)
     node: dict[str, Any] = data
     for part in parts[:-1]:
-        child = node.get(part)
-        if not isinstance(child, dict):
+        if part in node:
+            child = node[part]
+            if not isinstance(child, dict):
+                raise ConfigError(
+                    f"unknown config key {dotted!r} collides with known field {part!r}"
+                )
+        else:
             child = {}
             node[part] = child
         node = child
-    node[parts[-1]] = value
+    last = parts[-1]
+    if last in node:
+        raise ConfigError(f"unknown config key {dotted!r} collides with existing key {last!r}")
+    node[last] = value
 
 
 # --- coercion helpers ---------------------------------------------------------
@@ -497,13 +591,13 @@ def _coerce_int(value: Any) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        if value.is_integer():
-            return int(value)
-        raise _InvalidValue
+        if not math.isfinite(value) or not value.is_integer():
+            raise _InvalidValue
+        return int(value)
     if isinstance(value, str):
         try:
             return int(value.strip())
-        except ValueError:
+        except (ValueError, OverflowError):
             raise _InvalidValue from None
     raise _InvalidValue
 
@@ -512,13 +606,20 @@ def _coerce_float(value: Any) -> float:
     if isinstance(value, bool):
         raise _InvalidValue
     if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
         try:
-            return float(value.strip())
-        except ValueError:
+            result = float(value)
+        except (OverflowError, ValueError):
             raise _InvalidValue from None
-    raise _InvalidValue
+    elif isinstance(value, str):
+        try:
+            result = float(value.strip())
+        except (ValueError, OverflowError):
+            raise _InvalidValue from None
+    else:
+        raise _InvalidValue
+    if not math.isfinite(result):
+        raise _InvalidValue
+    return result
 
 
 def _coerce_str(value: Any) -> str:

@@ -1,17 +1,20 @@
 """tests/core/kernel/test_paths.py — contract tests for memrack_core.kernel.paths."""
 
 from pathlib import Path
+import os
 
 import pytest
 
 from memrack_core.kernel.paths import (
     InvalidNameError,
     PathEscapeError,
+    PathLawError,
     ScopePaths,
     atomic_write_text,
     contained,
     default_hermes_home,
     enforce_mode,
+    ensure_dir,
     profile_home,
     read_text,
     safe_name,
@@ -141,3 +144,57 @@ def test_contained_rejects_escape(tmp_path):
 
 def test_enforce_mode_missing_file_is_quiet(tmp_path):
     enforce_mode(tmp_path / "missing", 0o600)  # kein Raise, nur Warn-Log
+
+
+# --- review r1 regressions ----------------------------------------------------
+
+
+def test_profile_home_rejects_symlinked_profiles_escape(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "profiles").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PathEscapeError):
+        profile_home("tenant", root=root, ensure=True)
+    assert not (outside / "tenant").exists()
+
+
+def test_ensure_dir_intermediate_dirs_are_0700_under_umask_zero(tmp_path):
+    target = tmp_path / "a" / "b" / "c"
+    old_umask = os.umask(0)
+    try:
+        ensure_dir(target)
+    finally:
+        os.umask(old_umask)
+    for d in (tmp_path / "a", tmp_path / "a" / "b", target):
+        assert _mode(d) == 0o700
+
+
+def test_ensure_dir_does_not_chmod_existing_foreign_parent(tmp_path):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    os.chmod(parent, 0o755)
+    ensure_dir(parent / "child")
+    assert _mode(parent) == 0o755
+    assert _mode(parent / "child") == 0o700
+
+
+def test_read_text_invalid_utf8_raises_pathlaw_error(tmp_path):
+    p = tmp_path / "bad.json"
+    p.write_bytes(b"\xff\xfe")
+    with pytest.raises(PathLawError):
+        read_text(p)
+
+def test_ensure_dir_rejects_dangling_symlink_target(tmp_path):
+    target = tmp_path / "dangling"
+    os.symlink(tmp_path / "missing", target)
+    with pytest.raises(PathLawError):
+        ensure_dir(target)
+
+
+def test_ensure_dir_rejects_file_in_the_way(tmp_path):
+    target = tmp_path / "file"
+    target.write_text("x")
+    with pytest.raises(FileExistsError):
+        ensure_dir(target)

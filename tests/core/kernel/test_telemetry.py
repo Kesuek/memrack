@@ -1,5 +1,6 @@
 """tests/core/kernel/test_telemetry.py — contract tests for memrack_core.kernel.telemetry."""
 
+import json
 import threading
 
 import pytest
@@ -113,3 +114,26 @@ def test_default_metrics_functions_delegate():
     assert telemetry.METRICS is METRICS
     telemetry.counter("kernel.delegate", 1)  # Modulfunktion -> Prozess-Default
     assert METRICS.value("kernel.delegate") == 1
+
+
+# --- review r1 regressions ----------------------------------------------------
+
+
+def test_non_finite_inputs_rejected_without_mutation():
+    m = Metrics()
+    for bad in (float("nan"), float("inf"), float("-inf"), 10**400):
+        with pytest.raises(ValueError):
+            m.counter("ltm.c", bad)
+        with pytest.raises(ValueError):
+            m.gauge("ltm.g", bad)
+        with pytest.raises(ValueError):
+            m.observe_ms("ltm.t", bad)
+    assert m.names() == []
+    snap = m.snapshot()
+    assert snap["counters"] == {} and snap["gauges"] == {} and snap["timers"] == {}
+    json.dumps(snap, allow_nan=False)
+    # finite values still work and produce JSON-safe snapshots
+    m.counter("ltm.c", 2)
+    m.gauge("ltm.g", 1.5)
+    m.observe_ms("ltm.t", 3.0)
+    json.dumps(m.snapshot(), allow_nan=False)

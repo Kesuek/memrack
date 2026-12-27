@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -20,6 +21,18 @@ class MetricNameError(ValueError):
 
 class MetricKindError(ValueError):
     """Name schon als andere Art registriert (counter/gauge/timer)."""
+
+
+def _finite_number(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{what} must be a finite number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{what} must be a finite number, got {value!r}")
+    return number
 
 
 class Metrics:
@@ -43,35 +56,33 @@ class Metrics:
 
     def counter(self, name: str, n: int | float = 1) -> float:
         self._check_name(name)
-        if isinstance(n, bool) or not isinstance(n, (int, float)):
-            raise ValueError(f"counter increment must be a number, got {n!r}")
-        if n < 0:
+        number = _finite_number(n, "counter increment")
+        if number < 0:
             raise ValueError(f"counter increment must be >= 0, got {n!r}")
         with self._lock:
+            total = self._counters.get(name, 0.0) + number
+            if not math.isfinite(total):
+                raise ValueError(f"counter total must be finite, got {total!r}")
             self._claim_kind(name, "counter")
-            total = self._counters.get(name, 0.0) + float(n)
             self._counters[name] = total
             return total
 
     def gauge(self, name: str, value: int | float) -> None:
         self._check_name(name)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"gauge value must be a number, got {value!r}")
+        _finite_number(value, "gauge value")
         with self._lock:
             self._claim_kind(name, "gauge")
             self._gauges[name] = value
 
     def observe_ms(self, name: str, ms: float) -> None:
         self._check_name(name)
-        if isinstance(ms, bool) or not isinstance(ms, (int, float)):
-            raise ValueError(f"timer observation must be a number, got {ms!r}")
-        if ms < 0:
+        value = _finite_number(ms, "timer observation")
+        if value < 0:
             raise ValueError(f"timer observation must be >= 0, got {ms!r}")
-        value = float(ms)
         with self._lock:
-            self._claim_kind(name, "timer")
             stats = self._timers.get(name)
             if stats is None:
+                self._claim_kind(name, "timer")
                 self._timers[name] = {
                     "count": 1,
                     "sum": value,
@@ -79,8 +90,11 @@ class Metrics:
                     "max": value,
                 }
             else:
+                new_sum = stats["sum"] + value
+                if not math.isfinite(new_sum):
+                    raise ValueError(f"timer sum must be finite, got {new_sum!r}")
                 stats["count"] += 1
-                stats["sum"] += value
+                stats["sum"] = new_sum
                 if value < stats["min"]:
                     stats["min"] = value
                 if value > stats["max"]:

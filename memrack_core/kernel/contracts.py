@@ -98,6 +98,11 @@ class ContractError(ValueError):
     """Ein Contract-Wert verletzt das Gesetz (fail-closed, nie stilles Defaulting)."""
 
 
+def _has_control_chars(text: str) -> bool:
+    """True for C0, DEL and C1 control characters (checked before any strip)."""
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
 @dataclass(frozen=True)
 class ScopeKey:
     profile: str = "default"
@@ -106,18 +111,28 @@ class ScopeKey:
     agent: str = ""
 
     def __post_init__(self) -> None:
-        profile = self.profile.strip() if isinstance(self.profile, str) else ""
+        raw_profile = self.profile if isinstance(self.profile, str) else ""
+        if _has_control_chars(raw_profile):
+            raise ContractError(f"invalid scope profile {self.profile!r}")
+        profile = raw_profile.strip()
         if not profile or not _NAME_RE.fullmatch(profile):
             raise ContractError(f"invalid scope profile {self.profile!r}")
-        client = self.client.strip() if isinstance(self.client, str) else ""
+        raw_client = self.client if isinstance(self.client, str) else ""
+        if _has_control_chars(raw_client):
+            raise ContractError(f"invalid scope client {self.client!r}")
+        client = raw_client.strip()
         if not client or not _NAME_RE.fullmatch(client):
             raise ContractError(f"invalid scope client {self.client!r}")
         if not isinstance(self.session, str):
             raise ContractError(f"invalid scope session {self.session!r}")
+        if _has_control_chars(self.session):
+            raise ContractError(f"invalid scope session {self.session!r}")
         session = self.session.strip()
-        if len(session) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in session):
+        if len(session) > 128:
             raise ContractError(f"invalid scope session {self.session!r}")
         if not isinstance(self.agent, str):
+            raise ContractError(f"invalid scope agent {self.agent!r}")
+        if _has_control_chars(self.agent):
             raise ContractError(f"invalid scope agent {self.agent!r}")
         agent = self.agent.strip()
         if agent and not _NAME_RE.fullmatch(agent):
@@ -140,15 +155,12 @@ class ScopeKey:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ScopeKey":
-        profile = data.get("profile", "default")
-        client = data.get("client", "hermes")
-        session = data.get("session", "")
-        agent = data.get("agent", "")
+        # Only missing fields fall back to defaults; explicit values go through validation.
         return cls(
-            profile="default" if profile is None else profile,
-            client="hermes" if client is None else client,
-            session="" if session is None else session,
-            agent="" if agent is None else agent,
+            profile=data["profile"] if "profile" in data else "default",
+            client=data["client"] if "client" in data else "hermes",
+            session=data["session"] if "session" in data else "",
+            agent=data["agent"] if "agent" in data else "",
         )
 
 
@@ -161,7 +173,7 @@ class SearchRequest:
     scope: ScopeKey = field(default_factory=ScopeKey)
 
     def __post_init__(self) -> None:
-        query = str(self.query if self.query is not None else "").strip()
+        query = str(self.query or "").strip()
         if not isinstance(self.mode, str) or not _MODE_RE.fullmatch(self.mode):
             raise ContractError(f"invalid search mode {self.mode!r}")
         backend = self.backend
@@ -173,7 +185,7 @@ class SearchRequest:
                 raise ContractError(f"invalid backend {self.backend!r}")
         try:
             limit = int(self.limit)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ContractError(f"invalid search limit {self.limit!r}") from None
         limit = max(MIN_LIMIT, min(MAX_LIMIT, limit))
         scope = self.scope
@@ -214,21 +226,14 @@ class SearchRequest:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SearchRequest":
-        raw_scope = data.get("scope")
-        if isinstance(raw_scope, ScopeKey):
-            scope = raw_scope
-        elif isinstance(raw_scope, Mapping):
-            scope = ScopeKey.from_dict(raw_scope)
-        else:
-            scope = ScopeKey()
-        backend = data.get("backend")
-        return cls(
-            query=str(data.get("query") or ""),
-            mode=data.get("mode") or MODE_ALL,
-            backend=backend if backend else None,
-            limit=DEFAULT_LIMIT if data.get("limit") is None else data.get("limit"),
-            scope=scope,
-        )
+        # Only missing fields default; explicit values (including invalid ones) hit validation.
+        kwargs: dict[str, Any] = {
+            "query": data["query"] if "query" in data else "",
+        }
+        for key in ("mode", "backend", "limit", "scope"):
+            if key in data:
+                kwargs[key] = data[key]
+        return cls(**kwargs)
 
 
 @dataclass
@@ -471,7 +476,7 @@ def union_modes(
     cards: Mapping[str, "Card | Mapping[str, Any]"],
     names: Iterable[str] | None = None,
 ) -> list[str]:
-    order = list(names) if names is not None else sorted(cards)
+    order = sorted(names) if names is not None else sorted(cards)
     seen: dict[str, None] = {}
     for name in order:
         card = cards.get(name)

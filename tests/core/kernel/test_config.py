@@ -188,3 +188,107 @@ def test_known_keys_matches_dataclass_fields():
     assert kk["top"] == ("schema", "log_level")
     assert kk["ltm"] == tuple(f.name for f in dataclasses.fields(LtmConfig))
     assert kk["wm"] == tuple(f.name for f in dataclasses.fields(WmConfig))
+
+
+# --- review r1 regressions ----------------------------------------------------
+
+
+def test_unknown_literal_dotted_key_does_not_shadow_known_schema(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "schema.foo": 1})
+    cfg = load_config(tmp_path)
+    assert cfg.schema == 1
+    assert cfg.unknown.get("schema.foo") == 1
+    save_config(tmp_path, cfg)
+    back = load_config(tmp_path)
+    assert back.schema == 1
+    assert back.unknown.get("schema.foo") == 1
+    patched = save_patch(tmp_path, {"ltm": {"search_top_k": 4}})
+    assert patched.schema == 1
+    assert patched.ltm.search_top_k == 4
+    assert load_config(tmp_path).schema == 1
+
+
+def test_unknown_literal_dotted_and_nested_keys_both_preserved(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "foo.bar": 1, "foo": {"bar": 2}})
+    cfg = load_config(tmp_path)
+    assert len(cfg.unknown) == 2
+    assert set(cfg.unknown.values()) == {1, 2}
+    save_config(tmp_path, cfg)
+    data = json.loads((tmp_path / "memrack" / "config.json").read_text(encoding="utf-8"))
+    assert data["foo.bar"] == 1
+    assert data["foo"]["bar"] == 2
+    back = load_config(tmp_path)
+    assert set(back.unknown.values()) == {1, 2}
+
+
+def test_save_patch_deep_merges_unknown_objects(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "ltm": {"foo": {"a": 1, "b": 2}}})
+    cfg = save_patch(tmp_path, {"ltm": {"foo": {"a": 3}}})
+    assert cfg.unknown.get("ltm.foo.a") == 3
+    assert cfg.unknown.get("ltm.foo.b") == 2
+    back = load_config(tmp_path)
+    assert back.unknown.get("ltm.foo.a") == 3
+    assert back.unknown.get("ltm.foo.b") == 2
+
+
+def test_non_finite_values_fallback_warning_and_strict_error(tmp_path):
+    _write_cfg(tmp_path, {
+        "schema": 1,
+        "ltm": {"fanout_timeout_s": float("nan")},
+        "wm": {"match_threshold": "inf"},
+    })
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.fanout_timeout_s == 5.0
+    assert cfg.wm.match_threshold == 0.5
+    assert any("fanout_timeout_s" in w for w in cfg.warnings)
+    assert any("match_threshold" in w for w in cfg.warnings)
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, strict=True)
+    save_config(tmp_path, cfg)
+    raw = (tmp_path / "memrack" / "config.json").read_text(encoding="utf-8")
+    assert "NaN" not in raw and "Infinity" not in raw
+    json.loads(raw)
+    _write_cfg(tmp_path, {"schema": 1, "ltm": {"fanout_timeout_s": float("nan")}})
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, strict=True)
+    with pytest.raises(ConfigError):
+        save_patch(tmp_path, {"wm": {"match_threshold": float("inf")}})
+
+
+def test_invalid_utf8_config_falls_back_and_strict_raises(tmp_path):
+    (tmp_path / "memrack").mkdir()
+    (tmp_path / "memrack" / "config.json").write_bytes(b"\xff\xfe{")
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.search_top_k == 8
+    assert any("config unreadable" in w for w in cfg.warnings)
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, strict=True)
+
+
+def test_huge_json_int_for_float_field_falls_back_and_strict_raises(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "ltm": {"fanout_timeout_s": 10**400}})
+    cfg = load_config(tmp_path)
+    assert cfg.ltm.fanout_timeout_s == 5.0
+    assert any("fanout_timeout_s" in w for w in cfg.warnings)
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, strict=True)
+
+def test_unknown_non_finite_values_strict_raises_and_nonstrict_drops(tmp_path):
+    _write_cfg(tmp_path, {"schema": 1, "future": float("inf"), "ltm": {"fine": 1}})
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, strict=True)
+    cfg = load_config(tmp_path)
+    assert "future" not in cfg.unknown
+    assert cfg.unknown.get("ltm.fine") == 1
+    assert any("non-finite" in w for w in cfg.warnings)
+    patched = save_patch(tmp_path, {"ltm": {"search_top_k": 9}})
+    assert patched.ltm.search_top_k == 9
+
+
+def test_to_json_collision_reports_collision_not_non_finite():
+    cfg = Config()
+    cfg.unknown["schema"] = 5
+    with pytest.raises(ConfigError) as ei:
+        cfg.to_json()
+    assert "collides" in str(ei.value)
+    assert "non-finite" not in str(ei.value)

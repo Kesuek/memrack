@@ -181,3 +181,46 @@ def test_instance_bus_is_isolated_from_default_bus():
     assert got == ["instance"]  # nur der Instanz-Bus feuert
     bus.clear()
     events.BUS.clear(WRITE_COMMITTED)
+
+
+# --- review r1 regressions ----------------------------------------------------
+
+
+def test_hostile_handler_exception_and_repr_do_not_break_delivery(caplog):
+    bus = EventBus()
+    seen = []
+
+    class HostileError(Exception):
+        def __str__(self):
+            raise RuntimeError("str boom")
+
+    class HostileHandler:
+        def __call__(self, event):
+            raise HostileError()
+
+        def __repr__(self):
+            raise RuntimeError("repr boom")
+
+    bus.subscribe(WRITE_COMMITTED, HostileHandler())
+    bus.subscribe(WRITE_COMMITTED, lambda e: seen.append("after"))
+    assert bus.emit(WriteCommitted(backend="b")) == 1
+    assert seen == ["after"]
+    assert bus.handler_errors == 1
+    assert any(r.name == "memrack.kernel.events" for r in caplog.records)
+
+
+def test_telemetry_conflict_does_not_block_event_delivery(caplog):
+    from memrack_core.kernel import telemetry
+
+    telemetry.reset("kernel")
+    try:
+        telemetry.gauge("kernel.events.emitted", 1)
+        bus = EventBus()
+        seen = []
+        bus.subscribe(WRITE_COMMITTED, lambda e: seen.append("ok"))
+        assert bus.emit(WriteCommitted(backend="b")) == 1
+        assert seen == ["ok"]
+        records = [r for r in caplog.records if r.name == "memrack.kernel.events"]
+        assert any("telemetry" in r.getMessage() for r in records)
+    finally:
+        telemetry.reset("kernel")

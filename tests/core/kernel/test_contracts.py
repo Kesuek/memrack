@@ -295,7 +295,7 @@ def test_union_modes_sorted_and_deduped():
     }
     # Iteration über sorted(names): a zuerst (m1, m3), dann z (m2, m1->dup) => first-seen
     assert union_modes(cards) == ["m1", "m3", "m2"]
-    assert union_modes(cards, names=["z", "a"]) == ["m2", "m1", "m3"]
+    assert union_modes(cards, names=["z", "a"]) == ["m1", "m3", "m2"]  # names werden sortiert (§2.9)
     # Dict-Werte (Mappings) werden ebenso toleriert wie Card-Objekte
     assert union_modes({"a": {"name": "a", "modes": ["x", "y"]}}) == ["x", "y"]
     # Card.capability_union == union_modes
@@ -308,3 +308,60 @@ def test_valid_ts_and_utc_now_iso():
     assert valid_ts("2026-01-01T00:00:00Z") is False  # keine Mikrosekunden
     assert valid_ts("2026-01-01T00:00:00.123456Z") is True
     assert valid_ts("") is False
+
+
+# --- review r1 regressions ----------------------------------------------------
+
+
+def test_scope_key_from_dict_rejects_explicit_invalid_values():
+    assert ScopeKey.from_dict({}).key() == "default|hermes||"
+    assert ScopeKey.from_dict({"profile": "p"}).profile == "p"
+    for bad in (
+        {"profile": None},
+        {"client": None},
+        {"profile": ""},
+        {"session": None},
+        {"agent": None},
+    ):
+        with pytest.raises(ContractError):
+            ScopeKey.from_dict(bad)
+
+
+def test_search_request_from_dict_rejects_explicit_invalid_values():
+    assert SearchRequest.from_dict({"query": "q"}).mode == MODE_ALL
+    bad = {"query": "q", "mode": "", "backend": "", "scope": 3, "limit": None}
+    with pytest.raises(ContractError):
+        SearchRequest.from_dict(bad)
+    for payload in (
+        {"query": "q", "mode": ""},
+        {"query": "q", "backend": ""},
+        {"query": "q", "scope": 3},
+        {"query": "q", "limit": None},
+        {"query": "q", "scope": {"profile": None}},
+    ):
+        with pytest.raises(ContractError):
+            SearchRequest.from_dict(payload)
+
+
+def test_search_request_limit_overflow_and_query_zero_normalized():
+    with pytest.raises(ContractError):
+        SearchRequest(query="q", limit=float("inf"))
+    with pytest.raises(ContractError):
+        SearchRequest(query="q", limit=float("nan"))
+    assert SearchRequest(0).query == ""
+    assert SearchRequest(None).query == ""
+
+
+def test_scope_key_rejects_c1_control_chars():
+    with pytest.raises(ContractError):
+        ScopeKey(session="a\x85b")
+    with pytest.raises(ContractError):
+        ScopeKey(session="a\x9fb")
+
+def test_scope_key_rejects_control_chars_at_edges_before_strip():
+    with pytest.raises(ContractError):
+        ScopeKey(session="\x85tenant")
+    with pytest.raises(ContractError):
+        ScopeKey(session="tenant\x85")
+    with pytest.raises(ContractError):
+        ScopeKey(profile="tenant\t")

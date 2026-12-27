@@ -104,7 +104,15 @@ def profile_home(profile: str, *, root: str | Path | None = None, ensure: bool =
     if profile == "default":
         path = base
     else:
-        path = base / "profiles" / safe_name(profile, what="profile")
+        name = safe_name(profile, what="profile")
+        candidate = base / "profiles" / name
+        resolved_root = base.resolve()
+        resolved_candidate = candidate.resolve()
+        if resolved_candidate != resolved_root and resolved_root not in resolved_candidate.parents:
+            raise PathEscapeError(
+                f"profile path {resolved_candidate} escapes root {resolved_root}"
+            )
+        path = candidate
     if ensure:
         ensure_dir(path)
     return path
@@ -131,8 +139,33 @@ def contained(root: str | Path, *parts: str) -> Path:
 
 def ensure_dir(path: str | Path, *, mode: int = 0o700) -> Path:
     target = Path(path).expanduser()
-    target.mkdir(parents=True, exist_ok=True)
-    enforce_mode(target, mode)
+    if target.exists():
+        if not target.is_dir():
+            raise FileExistsError(f"{target} exists and is not a directory")
+        enforce_mode(target, mode)
+        return target
+    missing: list[Path] = []
+    current = target
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    # Create missing ancestors outermost-first with 0700; existing foreign parents stay untouched.
+    for directory in reversed(missing):
+        is_target = directory == target
+        directory_mode = mode if is_target else 0o700
+        try:
+            os.mkdir(directory, directory_mode)
+        except FileExistsError:
+            # A dangling symlink or a file in the way is not a directory: fail loud.
+            if not directory.is_dir():
+                raise PathLawError(f"{directory} exists and is not a directory")
+            if is_target:
+                enforce_mode(directory, directory_mode)
+            continue
+        enforce_mode(directory, directory_mode)
     return target
 
 
@@ -168,5 +201,7 @@ def read_text(path: str | Path, default: str | None = None) -> str | None:
         return target.read_text(encoding="utf-8")
     except FileNotFoundError:
         return default
+    except UnicodeDecodeError as exc:
+        raise PathLawError(f"cannot decode {target}: {exc}") from exc
     except OSError as exc:
         raise PathLawError(f"cannot read {target}: {exc}") from exc

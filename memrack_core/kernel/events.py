@@ -31,6 +31,47 @@ _MAX_DEPTH = 8
 _LOG = get_logger("kernel.events")
 
 
+def _safe_exc_text(exc: BaseException) -> str:
+    try:
+        return str(exc)
+    except Exception:
+        try:
+            return f"<{type(exc).__name__}>"
+        except Exception:
+            return "<unprintable exception>"
+
+
+def _handler_label(handler: Any) -> str:
+    try:
+        name = getattr(handler, "__name__", None)
+    except Exception:
+        name = None
+    if isinstance(name, str) and name:
+        return name
+    try:
+        return repr(handler)
+    except Exception:
+        try:
+            return f"<{type(handler).__name__} object>"
+        except Exception:
+            return "<handler>"
+
+
+def _count_metric(name: str) -> None:
+    try:
+        telemetry.counter(name)
+    except Exception as exc:
+        try:
+            _LOG.warning(
+                "memrack event telemetry failed for %s: %s: %s",
+                name,
+                type(exc).__name__,
+                _safe_exc_text(exc),
+            )
+        except Exception:
+            pass  # telemetry failure must never abort event delivery
+
+
 @dataclass(frozen=True)
 class WriteCommitted:
     TYPE: ClassVar[str] = WRITE_COMMITTED
@@ -167,7 +208,7 @@ class EventBus:
         depth = getattr(self._local, "depth", 0) + 1
         if depth > _MAX_DEPTH:
             self.dropped += 1
-            telemetry.counter(_M_DROPPED)
+            _count_metric(_M_DROPPED)
             _LOG.error(
                 "memrack event %s dropped (recursion depth %d > %d)", kind, depth, _MAX_DEPTH
             )
@@ -177,22 +218,25 @@ class EventBus:
             with self._lock:
                 snapshot = [sub for sub in self._subs if sub.kind == kind]
             snapshot.sort(key=lambda sub: sub.seq)
-            telemetry.counter(_M_EMITTED)
-            telemetry.counter("kernel.events." + TYPE_METRIC[kind])
+            _count_metric(_M_EMITTED)
+            _count_metric("kernel.events." + TYPE_METRIC[kind])
             delivered = 0
             for sub in snapshot:
                 try:
                     sub.handler(event)
                 except Exception as exc:
-                    self.handler_errors += 1
-                    telemetry.counter(_M_ERRORS)
-                    _LOG.warning(
-                        "memrack event %s handler %s failed: %s: %s",
-                        kind,
-                        getattr(sub.handler, "__name__", repr(sub.handler)),
-                        type(exc).__name__,
-                        exc,
-                    )
+                    try:
+                        self.handler_errors += 1
+                        _count_metric(_M_ERRORS)
+                        _LOG.warning(
+                            "memrack event %s handler %s failed: %s: %s",
+                            kind,
+                            _handler_label(sub.handler),
+                            type(exc).__name__,
+                            _safe_exc_text(exc),
+                        )
+                    except Exception:
+                        pass  # error bookkeeping must never abort delivery
                 else:
                     delivered += 1
             return delivered
