@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,11 +79,50 @@ class ScopePaths:
         return self.home / DOCK_DIRNAME
 
     def ensure(self) -> "ScopePaths":
+        assert_scope_contained(self)
         ensure_dir(self.store_dir)
         ensure_dir(self.cache_dir)
         ensure_dir(self.tmp_dir)
         ensure_dir(self.removed_cards_dir)
         return self
+
+
+_SCOPE_COMPONENTS: tuple[tuple[str, ...], ...] = (
+    ("plugin-data",),
+    ("plugin-data", "memrack"),
+    ("plugin-data", "memrack", "memrack.db"),
+    ("plugin-data", "memrack", "memrack.db-wal"),
+    ("plugin-data", "memrack", "memrack.db-shm"),
+    ("plugin-data", "memrack", "memrack.db-journal"),
+    ("plugin-data", "memrack", "cache"),
+    ("plugin-data", "memrack", "cache", "tmp"),
+    ("plugin-data", "memrack", "removed-cards"),
+)
+
+
+def assert_scope_contained(paths: ScopePaths) -> None:
+    """Reject symlinked scope components before any side effect (Path-Law)."""
+    root = paths.home.expanduser().resolve()
+    for parts in _SCOPE_COMPONENTS:
+        current = root
+        for part in parts:
+            current = current / part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise PathLawError(f"cannot stat {current}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise PathEscapeError(
+                    f"symlinked scope path component not allowed: {current}"
+                )
+            try:
+                resolved = current.resolve(strict=False)
+            except OSError as exc:
+                raise PathLawError(f"cannot resolve {current}: {exc}") from exc
+            if resolved != root and root not in resolved.parents:
+                raise PathEscapeError(f"path {resolved} escapes home {root}")
 
 
 def default_hermes_home() -> Path:
