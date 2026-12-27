@@ -7,14 +7,18 @@ The store carries its OWN corpus as chunks (`plugin-data/memrack/vec-index.db`):
   - `facts_vec2` (vec0 embeddings; rowid = chunk id)
   - `chunk_heat` (chunk_id PK, heat) — the own per-chunk heat counter
   - `idx_meta`   (key, value) — store markers
-  - `ingest_jobs` (the queue table of the documented store shape; the async
-                 worker lives in the ingest slice, not here)
+  - `ingest_jobs` (the frozen queue table created through `ltm.ingest`;
+                 the async worker lives in the ingest slice, driven through
+                 this backend's public coupling methods)
 
-Ingest is synchronous in this slice: `add_source()` chunks the source
-(sentence boundaries, hard split for over-long sentences), prefixes every chunk
-with the sibling `<stem>-kontext.md` context header when the source is a file,
-embeds batch-wise and REPLACES the chunks of the same `source_ref`. No LLM
-calls; the embedder is the only model contact (local Ollama by default, an
+Ingest is synchronous by default: `add_source()` chunks the source (sentence
+boundaries, hard split for over-long sentences), prefixes every chunk with the
+sibling `<stem>-kontext.md` context header when the source is a file, embeds
+batch-wise and REPLACES the chunks of the same `source_ref`. With the
+`vec_ingest_async` switch ON (default OFF, read from the provider config),
+sources above the sync chunk threshold enter the `ingest_jobs` queue and the
+worker in `ltm.ingest` embeds them batch-wise with per-batch checkpoints. No
+LLM calls; the embedder is the only model contact (local Ollama by default, an
 OpenAI-compatible endpoint on request, or an injected embedder).
 
 `sqlite_vec` is an optional third-party dependency and is imported lazily; when
@@ -49,6 +53,7 @@ from memrack_core.kernel.paths import (
     open_scope_dirs,
     scope_paths,
 )
+from ..ingest import SYNC_CHUNK_LIMIT, IngestQueue, ensure_schema, ingest_async_enabled
 from ..sdk import MemrackBackend
 
 __all__ = ["VecBackend", "chunk_text", "export_backend"]
@@ -199,6 +204,117 @@ class VecBackend(MemrackBackend):
         self._batch = 8
         self._vec_ok = False
         self._vec_gap = "not initialized"
+        # The async ingest queue lives in ltm/ingest.py: this backend only
+        # exposes the public coupling surface (store, lock, embedder, chunking
+        # and batch writes). `vec_ingest_async` (default OFF) decides whether
+        # add_source queues or stays synchronous.
+        self._async_enabled = False
+        self._queue = IngestQueue(self)
+
+    # ── ingest-queue coupling (public surface driven by ltm.ingest) ──
+
+    def queue_store(self) -> sqlite3.Connection | None:
+        """The store connection carrying `ingest_jobs`/`idx_meta` (None when closed)."""
+        return self._store
+
+    def store_lock(self):
+        """The store lock; the queue holds it for short SQL sections only."""
+        return self._lock
+
+    def ingest_ready(self) -> bool:
+        """Claim gate: a ready embedder is required before a job is claimed."""
+        return bool(self._vec_ok)
+
+    def embed_batch_size(self) -> int:
+        return self._batch
+
+    def embed_batch(self, texts) -> list[list[float]]:
+        """One embedding call for the ingest worker (same embedder as search)."""
+        return self._embed(list(texts))
+
+    def read_source(self, path, pages=None) -> str:
+        """Public source read (containment checks included) for the worker."""
+        return self._read_source(path, pages)
+
+    def prepare_chunks(
+        self, text, *, chunk_chars=1200, chunk_overlap=0, path=None, source_ref=None
+    ) -> list[str]:
+        """Chunk one source and apply the sibling-context header to every chunk.
+
+        The `<stem>-kontext.md` header applies to path sources only (text
+        ingest never reads a sidecar). Mechanical chunking, no LLM calls.
+        """
+        chunks = chunk_text(text, chunk_chars=chunk_chars, chunk_overlap=chunk_overlap)
+        if chunks and path is not None:
+            header = _sidecar_context(path, source_ref)
+            if header:
+                # The header rides on EVERY chunk (chunk-level context prefix);
+                # it slightly exceeds chunk_chars — acceptable against the
+                # embedder's token window.
+                chunks = [f"[{header}] {chunk}" for chunk in chunks]
+        return chunks
+
+    def write_source_batch(
+        self, conn, source_ref, chunks, vectors, start
+    ) -> int:
+        """Insert one embedded batch for `chunks[start:]`; returns replaced rows.
+
+        `start == 0` replaces the whole source first (old chunks, their heat
+        rows, orphan embeddings). The caller holds `store_lock()` and owns the
+        transaction — no commit here, so batch rows and the queue checkpoint
+        commit atomically. `sqlite_vec` is imported lazily.
+        """
+        import sqlite_vec
+
+        ts = utc_now_iso()
+        replaced = 0
+        if start == 0:
+            old_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM vecchunks WHERE source_ref = ?", (source_ref,)
+                ).fetchall()
+            ]
+            replaced = len(old_ids)
+            conn.execute("DELETE FROM vecchunks WHERE source_ref = ?", (source_ref,))
+            if old_ids:
+                conn.executemany(
+                    "DELETE FROM chunk_heat WHERE chunk_id = ?",
+                    [(i,) for i in old_ids],
+                )
+                conn.execute(
+                    "DELETE FROM facts_vec2 WHERE rowid NOT IN (SELECT id FROM vecchunks)"
+                )
+        next_id = (
+            conn.execute("SELECT COALESCE(MAX(id), 0) FROM vecchunks").fetchone()[0] + 1
+        )
+        for offset, (chunk, vec) in enumerate(
+            zip(chunks[start:start + len(vectors)], vectors)
+        ):
+            cid = next_id + offset
+            conn.execute(
+                "INSERT OR REPLACE INTO vecchunks(id, source_ref, chunk_idx, content,"
+                " hash, ts) VALUES(?, ?, ?, ?, ?, ?)",
+                (cid, source_ref, start + offset, chunk, _sha256(chunk), ts),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO facts_vec2(rowid, embedding) VALUES(?, ?)",
+                (cid, sqlite_vec.serialize_float32(vec)),
+            )
+        return replaced
+
+    def finalize_source(self, conn, source_ref, text) -> None:
+        """Completion bookkeeping: dedupe marker lands, orphan embeddings drop.
+
+        Caller owns the transaction (no commit here).
+        """
+        conn.execute(
+            "DELETE FROM facts_vec2 WHERE rowid NOT IN (SELECT id FROM vecchunks)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO idx_meta(key, value) VALUES(?, ?)",
+            ("src_hash:" + source_ref, _sha256(str(text))),
+        )
 
     # ── lifecycle ──
 
@@ -215,6 +331,8 @@ class VecBackend(MemrackBackend):
             self._batch = max(1, int(self._provider_config.get("vec_backfill_batch") or 8))
         except (TypeError, ValueError):
             self._batch = 8
+        self._async_enabled = ingest_async_enabled(self._provider_config)
+        self._queue.shutdown()  # a re-initialize stops a previous worker first
         paths = scope_paths(home)
         with self._lock:
             self._close()
@@ -249,6 +367,11 @@ class VecBackend(MemrackBackend):
                 self._vec_ok = False
                 self._vec_gap = f"extension/store setup failed: {exc}"
                 _LOG.warning("vec backend degraded: %s", exc)
+            if self._async_enabled:
+                # Recover abandoned jobs, sweep old terminal rows, wake the
+                # lazy worker (it parks itself when the embedder is down —
+                # jobs wait honestly queued until the next ready initialize).
+                self._queue.activate()
             if self._vec_ok:
                 _LOG.info("vec backend ready (%s, store %s)", self._model, self._store_path)
             else:
@@ -317,17 +440,8 @@ class VecBackend(MemrackBackend):
             "  heat INTEGER NOT NULL DEFAULT 0);"
             "CREATE TABLE IF NOT EXISTS idx_meta ("
             "  key TEXT PRIMARY KEY, value TEXT);"
-            "CREATE TABLE IF NOT EXISTS ingest_jobs ("
-            "  id INTEGER PRIMARY KEY,"
-            "  source_ref TEXT NOT NULL UNIQUE,"
-            "  path TEXT,"
-            "  text TEXT,"
-            "  chunk_chars INTEGER, chunk_overlap INTEGER,"
-            "  state TEXT NOT NULL CHECK (state IN"
-            "    ('queued','running','done','failed')),"
-            "  chunks_done INTEGER DEFAULT 0, chunks_total INTEGER DEFAULT 0,"
-            "  error TEXT, created_at TEXT, updated_at TEXT);"
         )
+        ensure_schema(conn)  # ingest_jobs: the frozen queue DDL of ltm.ingest
         row = conn.execute(
             "SELECT value FROM idx_meta WHERE key='version_law'").fetchone()
         if row is None:
@@ -337,6 +451,7 @@ class VecBackend(MemrackBackend):
         conn.commit()
 
     def shutdown(self) -> None:
+        self._queue.shutdown()
         with self._lock:
             self._close()
             self._vec_ok = False
@@ -529,8 +644,12 @@ class VecBackend(MemrackBackend):
         """Ingest one source: read → chunk → embed-batched → replace by `source_ref`.
 
         Exactly one of `text`/`path` is required. Re-ingesting a `source_ref`
-        REPLACES its chunks, so a refresh is idempotent. Synchronous: the
-        result is `status="ingested"` with `chunks_total == chunks_done`.
+        REPLACES its chunks, so a refresh is idempotent. With the
+        `vec_ingest_async` switch ON, sources above SYNC_CHUNK_LIMIT chunks
+        enter the ingest queue instead of racing the call timeout: the answer
+        is `status="queued"` with the `job_id`, and the worker in `ltm.ingest`
+        embeds batch-wise with per-batch checkpoints. Smaller sources stay
+        synchronous (`status="ingested"`, `chunks_total == chunks_done`).
         """
         if not isinstance(source_ref, str) or not source_ref.strip():
             raise ValueError(
@@ -550,16 +669,21 @@ class VecBackend(MemrackBackend):
         text = str(text or "")
         if not text.strip():
             raise ValueError("source text is empty — nothing to ingest")
-        chunks = chunk_text(text, chunk_chars=chars, chunk_overlap=overlap)
+        chunks = self.prepare_chunks(
+            text, chunk_chars=chars, chunk_overlap=overlap, path=path,
+            source_ref=source_ref,
+        )
         if not chunks:
             raise ValueError("source text produced no chunks")
-        if path is not None:
-            header = _sidecar_context(path, source_ref)
-            if header:
-                # The header rides on EVERY chunk (chunk-level context prefix);
-                # it slightly exceeds chunk_chars — acceptable against the
-                # embedder's token window.
-                chunks = [f"[{header}] {chunk}" for chunk in chunks]
+        if self._async_enabled and len(chunks) > SYNC_CHUNK_LIMIT:
+            return self._queue.enqueue(
+                source_ref,
+                text=text,
+                path=path,
+                chunk_chars=chars,
+                chunk_overlap=overlap,
+                chunks_est=len(chunks),
+            )
         vecs: list[list[float]] = []
         for start in range(0, len(chunks), self._batch):
             window = chunks[start:start + self._batch]
@@ -569,40 +693,11 @@ class VecBackend(MemrackBackend):
                     f"embedding count mismatch: {len(got)} != {len(window)}"
                 )
             vecs.extend(got)
-        import sqlite_vec
-
-        ts = utc_now_iso()
         with self._lock:
             store = self._connection()
-            old_ids = [
-                row[0]
-                for row in store.execute(
-                    "SELECT id FROM vecchunks WHERE source_ref = ?", (source_ref,)
-                ).fetchall()
-            ]
-            next_id = store.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM vecchunks").fetchone()[0] + 1
             try:
-                store.execute("DELETE FROM vecchunks WHERE source_ref = ?", (source_ref,))
-                if old_ids:
-                    store.executemany(
-                        "DELETE FROM chunk_heat WHERE chunk_id = ?",
-                        [(i,) for i in old_ids],
-                    )
-                    store.execute(
-                        "DELETE FROM facts_vec2 WHERE rowid NOT IN (SELECT id FROM vecchunks)"
-                    )
-                for i, (chunk, vec) in enumerate(zip(chunks, vecs)):
-                    cid = next_id + i
-                    store.execute(
-                        "INSERT INTO vecchunks(id, source_ref, chunk_idx, content, hash, ts)"
-                        " VALUES(?, ?, ?, ?, ?, ?)",
-                        (cid, source_ref, i, chunk, _sha256(chunk), ts),
-                    )
-                    store.execute(
-                        "INSERT OR REPLACE INTO facts_vec2(rowid, embedding) VALUES(?, ?)",
-                        (cid, sqlite_vec.serialize_float32(vec)),
-                    )
+                replaced = self.write_source_batch(store, source_ref, chunks, vecs, 0)
+                self.finalize_source(store, source_ref, text)
                 store.commit()
             except sqlite3.Error as exc:
                 store.rollback()
@@ -612,14 +707,38 @@ class VecBackend(MemrackBackend):
             "source_ref": source_ref,
             "chunks_total": len(chunks),
             "chunks_done": len(chunks),
-            "replaced": len(old_ids),
+            "replaced": replaced,
         }
 
     def ingest_status(self, source_ref) -> dict | None:
-        """Queue/store view of one source; None when the source was never ingested."""
+        """Queue/store truth of one source; None when never ingested or queued.
+
+        A queued/running/failed job reports the queue row (`status` = job
+        state, `done` maps to `ingested`); otherwise the store view answers.
+        """
         if not isinstance(source_ref, str) or not source_ref.strip():
             return None
         source_ref = source_ref.strip()
+        with self._lock:
+            store = self._connection()
+            job = store.execute(
+                "SELECT id, state, COALESCE(chunks_done, 0),"
+                " COALESCE(chunks_total, 0), error, updated_at"
+                " FROM ingest_jobs WHERE source_ref = ?",
+                (source_ref,),
+            ).fetchone()
+        if job is not None:
+            jid, state, done, total, error, updated_at = job
+            return {
+                "source_ref": source_ref,
+                "status": "ingested" if state == "done" else state,
+                "state": state,
+                "job_id": int(jid),
+                "chunks_total": int(total),
+                "chunks_done": int(done),
+                "error": error,
+                "ts": updated_at,
+            }
         with self._lock:
             store = self._connection()
             row = store.execute(

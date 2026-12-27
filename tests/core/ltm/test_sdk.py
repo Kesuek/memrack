@@ -144,11 +144,13 @@ def test_ltm_package_export_surface():
         "conformance",
         "docking",
         "executor",
+        "ingest",
         "rack",
         "registry",
         "rrf",
         "sdk",
         "search_flow",
+        "write",
     ]
     assert ltm.sdk is sdk
     for name in ltm.__all__:
