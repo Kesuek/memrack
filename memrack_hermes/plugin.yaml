@@ -1,0 +1,9 @@
+name: memrack_hermes
+version: 0.13.0.dev0
+description: "memrack Hermes adapter: MemoryProvider bridge (hooks -> client/flows) + ContextEngine Form A (WM tail-block selection, maintenance observe/ingest) over memrack_core — works identically with the embedded store and the daemon; plus the catalog-proxy provider loader seam."
+author: Kesuek
+license: MIT
+capabilities: [tools.override]
+hooks:
+  - on_session_end
+  - on_memory_write
