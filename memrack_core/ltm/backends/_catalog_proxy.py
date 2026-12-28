@@ -13,7 +13,7 @@ host directly — memrack mirrors the ABC and bends four channels:
   ② system_prompt_block()      concat into memrack's block behind an origin
                                header line naming the provider.
   ③ get_tool_schemas           mirrored under the memrack namespace by the
-                               64-cap name chain (docking.py) — or deliberately
+                               64-cap name chain + mirror map — or deliberately
                                NOT mirrored: a per-provider decision, recorded
                                in the card.
   pass-through for the rest    initialize/shutdown (the provider's own
@@ -40,13 +40,9 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from ..docking import (
-    MirrorNameError,
-    _ensure_unique,
-    _mirror_tool_names,
-    _tool_name_of,
-)
-from ..sdk import MemrackBackend
+from memrack_core.ltm.sdk import MemrackBackend
+from memrack_core.tools import mirror
+from memrack_core.tools.namechain import MirrorNameError  # noqa: F401 (re-exported)
 
 __all__ = [
     "CatalogProxyBackend",
@@ -76,23 +72,6 @@ def _truth(value, default=False):
     if isinstance(value, bool) or value is None:
         return bool(value) if value is not None else default
     return str(value or "").strip().lower() in _TRUTHY_STRINGS
-
-
-def _with_tool_name(schema, new_name):
-    """A copy of one tool schema carrying the mirrored name (shape-preserving:
-    only the name field changes; description/parameters travel untouched)."""
-    if not isinstance(schema, Mapping):
-        return schema
-    function = schema.get("function")
-    if isinstance(function, Mapping):
-        out = dict(schema)
-        function = dict(function)
-        function["name"] = new_name
-        out["function"] = function
-        return out
-    out = dict(schema)
-    out["name"] = new_name
-    return out
 
 
 class CatalogProxyBackend(MemrackBackend):
@@ -139,6 +118,7 @@ class CatalogProxyBackend(MemrackBackend):
         self._dec_query = query_capable
         self._mirror_orig = {}
         self._mirrors = {}
+        self._mirror_map = mirror.MirrorMap(self.name or "", {}, enabled=False)
         self._mirror_built = False
         self._docked = False
         self.manifest = None
@@ -149,22 +129,13 @@ class CatalogProxyBackend(MemrackBackend):
     # ── per-provider decisions: recorded decision data, never inferred ──
 
     def _mirror_enabled(self):
-        """Umlenkung ③ on/off: constructor decision > the card's recorded
-        ``mirror_decision`` (in {"mirror", "off"}) > a non-empty recorded
-        ``mirror_tools`` mapping > undecided = fail-closed off."""
-        if self._dec_mirror is not None:
-            return bool(self._dec_mirror)
-        man = getattr(self, "manifest", None)
-        if isinstance(man, Mapping):
-            decision = man.get("mirror_decision")
-            if decision is not None:
-                text = str(decision).strip().lower()
-                if text in ("mirror", "off"):
-                    return text == "mirror"
-            tools = man.get("mirror_tools")
-            if isinstance(tools, Mapping):
-                return bool(tools)
-        return False
+        """Umlenkung ③ on/off — the shared decision law (`tools.mirror`):
+        constructor decision > the card's recorded ``mirror_decision`` (in
+        {"mirror", "off"}) > a non-empty recorded ``mirror_tools`` mapping >
+        undecided = fail-closed off."""
+        return mirror.mirror_enabled(
+            self._dec_mirror, manifest=getattr(self, "manifest", None)
+        )
 
     def _writes_enabled(self):
         """The on_memory_write forward decision: constructor > the card's
@@ -202,32 +173,26 @@ class CatalogProxyBackend(MemrackBackend):
 
     def _mirror_map_on(self, provider):
         """{original: effective} for the provider's CURRENT tool list through
-        the shared name chain (docking.py). A set whose effective names
-        collide raises MirrorNameError (fail-closed law)."""
-        tools = []
-        if provider is not None:
-            schemas_fn = getattr(provider, "get_tool_schemas", None)
-            if callable(schemas_fn):
-                for schema in list(schemas_fn() or []):
-                    tool = _tool_name_of(schema)
-                    if tool:
-                        tools.append(str(tool))
-        mapping = _mirror_tool_names(self.name, tools)
-        # per-OCCURRENCE names: the same tool registered twice is itself the
-        # collision case (a dict would silently collapse that).
-        _ensure_unique(
-            [mapping[tool] for tool in tools],
-            origin="provider %r tool mirror" % self.name,
+        the shared name chain (`tools.mirror.MirrorMap`). A set whose effective
+        names collide raises MirrorNameError (fail-closed law)."""
+        tool_map = mirror.MirrorMap.from_provider(
+            self.name, provider, origin="provider %r tool mirror" % self.name
         )
-        return mapping
+        self._mirror_map = tool_map
+        return tool_map.original_to_effective()
+
+    def _mirror_off(self):
+        """The mirror-off state: empty maps, nothing dispatchable."""
+        self._mirror_orig, self._mirrors = {}, {}
+        self._mirror_map = mirror.MirrorMap(self.name or "", {}, enabled=False)
+        self._mirror_built = False
 
     def _mirror_maps(self):
         """(original->effective, effective->original); built on first resolve
         and cached until shutdown (or a mirror-off decision)."""
         with self._lock:
             if not self._mirror_enabled():
-                self._mirror_orig, self._mirrors = {}, {}
-                self._mirror_built = False
+                self._mirror_off()
                 return {}, {}
             if self._provider is None:
                 return {}, {}      # nothing to map yet; never cache an empty map
@@ -241,26 +206,18 @@ class CatalogProxyBackend(MemrackBackend):
     def _mirror_schemas(self):
         with self._lock:
             if not self._mirror_enabled():
-                self._mirror_orig, self._mirrors = {}, {}
-                self._mirror_built = False
+                self._mirror_off()
                 return []
-            original_to_effective, _ = self._mirror_maps()
+            self._mirror_maps()
             provider = self._provider
         if provider is None:
             return []
         schemas_fn = getattr(provider, "get_tool_schemas", None)
         if not callable(schemas_fn):
             return []
-        out = []
-        for schema in list(schemas_fn() or []):
-            tool = _tool_name_of(schema)
-            if not tool:
-                continue
-            effective = original_to_effective.get(tool)
-            if not effective:
-                continue      # a schema that drifted off the chain maps nowhere
-            out.append(_with_tool_name(schema, effective))
-        return out
+        # the shared map rewrites the schemas: a schema that drifted off the
+        # chain maps nowhere and is dropped (never registered under a guess)
+        return self._mirror_map.rewrite(list(schemas_fn() or []))
 
     def get_tool_schemas(self):
         """Umlenkung ③: the provider's tool schemas mirrored under the memrack
@@ -277,21 +234,10 @@ class CatalogProxyBackend(MemrackBackend):
         to the provider's ORIGINAL tool name and hands provider.handle_tool_call
         the original name (the provider never sees the memrack namespace).
         Unknown names — including the original names themselves — fail closed
-        (KeyError, never a guessed tool)."""
-        _, mirrors = self._mirror_maps()
-        original = mirrors.get(str(name or ""))
-        if original is None:
-            raise KeyError(
-                "tool %r is not a registered mirrored name of %r (fail-closed: "
-                "nothing dispatched)" % (str(name or ""), self.name)
-            )
-        provider = self._provider
-        if provider is None:
-            raise KeyError("catalog dock %r has no provider bound" % self.name)
-        fn = getattr(provider, "handle_tool_call", None)
-        if not callable(fn):
-            raise KeyError("provider %r does not answer tool calls" % self.name)
-        return fn(original, dict(args or {}), **kwargs)
+        (KeyError, never a guessed tool). The map + dispatch live in
+        `tools.mirror.MirrorMap` (one mirror seam for every surface)."""
+        self._mirror_maps()
+        return self._mirror_map.dispatch(self._provider, name, args, **kwargs)
 
     def handle_mirrored_call(self, name, args=None, **kwargs):
         """Old-name alias for handle_tool_call(name, args)."""
@@ -338,9 +284,7 @@ class CatalogProxyBackend(MemrackBackend):
         finally:
             with self._lock:
                 self._provider = None
-                self._mirror_orig = {}
-                self._mirrors = {}
-                self._mirror_built = False
+                self._mirror_off()
         return None
 
     # ── Umlenkung 1: prefetch fusion (never a direct host injection) ──
