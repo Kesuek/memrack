@@ -1,20 +1,25 @@
 """executor.py — parallel fan-out with one total time budget and isolated failures.
 
 `fan_out(jobs, *, budget_s=2.0, max_workers=8)` runs zero-argument callables
-in a thread pool and returns a `FanOut` with one result slot per job, in job
-order. The budget is a TOTAL wall-clock budget for the whole call: the call
-returns when all jobs finished or when the budget elapsed, whichever comes
+on daemon worker threads and returns a `FanOut` with one result slot per job,
+in job order. The budget is a TOTAL wall-clock budget for the whole call: the
+call returns when all jobs finished or when the budget elapsed, whichever comes
 first. Partial results of finished jobs are kept; unfinished jobs become
 timeout errors; a raised exception is isolated to its own slot and never
 stops its siblings. Result and error order always follow the input job order,
-never the completion order. An unfinished worker thread is abandoned (the
-pool shuts down without waiting) so the caller never blocks past the budget.
+never the completion order.
+
+`max_workers` bounds how many jobs execute at the same time (a semaphore gate).
+Every worker is a daemon thread and the caller stops joining at the deadline,
+so a job that hangs past the budget (e.g. a dead backend call) is abandoned
+without blocking the caller OR interpreter shutdown. There is no cooperative
+cancellation: an abandoned job simply runs out on its daemon thread.
 """
 
 from __future__ import annotations
 
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -78,31 +83,53 @@ def fan_out(
     if not funcs:
         return fan
 
-    pool = ThreadPoolExecutor(
-        max_workers=min(workers_cap, len(funcs)),
-        thread_name_prefix="memrack-fanout",
-    )
-    try:
-        futures = [pool.submit(func) for func in funcs]
-        deadline = time.monotonic() + budget
-        done, _not_done = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
-    finally:
-        # Never block past the budget on an unfinished worker.
-        pool.shutdown(wait=False, cancel_futures=True)
+    deadline = time.monotonic() + budget
+    gate = threading.Semaphore(min(workers_cap, len(funcs)))
+    lock = threading.Lock()
+    outcomes: list[tuple[str, Any] | None] = [None] * len(funcs)
 
-    for index, future in enumerate(futures):
-        if future in done:
+    def record(index: int, kind: str, payload: Any) -> None:
+        with lock:
+            outcomes[index] = (kind, payload)
+
+    def run_job(index: int, func: Callable[[], Any]) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not gate.acquire(timeout=remaining):
+            return  # never got a slot inside the budget -> timeout
+        try:
+            if deadline - time.monotonic() <= 0:
+                return
             try:
-                fan.results[index] = future.result()
-            except Exception as exc:  # isolated per job
-                fan.errors.append(
-                    {
-                        "index": index,
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "timeout": False,
-                    }
-                )
-        else:
+                value = func()
+            except BaseException as exc:  # isolated per job, never escapes
+                record(index, "error", f"{type(exc).__name__}: {exc}")
+                return
+            record(index, "ok", value)
+        finally:
+            gate.release()
+
+    threads: list[threading.Thread] = []
+    for index, func in enumerate(funcs):
+        thread = threading.Thread(
+            target=run_job,
+            args=(index, func),
+            name=f"memrack-fanout-{index}",
+            daemon=True,
+        )
+        threads.append(thread)
+        thread.start()
+
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(timeout=remaining)
+
+    with lock:
+        collected = list(outcomes)
+
+    for index, outcome in enumerate(collected):
+        if outcome is None:
             fan.errors.append(
                 {
                     "index": index,
@@ -110,4 +137,14 @@ def fan_out(
                     "timeout": True,
                 }
             )
+        elif outcome[0] == "error":
+            fan.errors.append(
+                {
+                    "index": index,
+                    "error": outcome[1],
+                    "timeout": False,
+                }
+            )
+        else:
+            fan.results[index] = outcome[1]
     return fan

@@ -15,10 +15,16 @@ import and no I/O of its own:
   "ingest"}}`.
 - `replace_backend(name, backend) -> Card`: swaps (or adds) one member and
   rebuilds its card immediately.
+
+Membership and cards are one shared state: a small `RLock` guards the map
+writes and the paired snapshot reads, so `search`/`status` never observe a
+torn (new backend, old card) pair. The lock is never held across a backend
+call; search runs on a copied snapshot.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -51,6 +57,7 @@ class Rack:
     """Membership of backends with their derived cards; explicit search + status."""
 
     def __init__(self, backends: Mapping[str, Any] | Iterable[Any] | None = None):
+        self._lock = threading.RLock()
         self.backends: dict[str, Any] = {}
         self.cards: dict[str, Card] = {}
         if backends is None:
@@ -73,9 +80,15 @@ class Rack:
         clean_name = _validated_name(name)
         clean_backend = _validated_backend(backend)
         card = card_for_backend(clean_backend)
-        self.backends[clean_name] = clean_backend
-        self.cards[clean_name] = card
+        with self._lock:
+            self.backends[clean_name] = clean_backend
+            self.cards[clean_name] = card
         return card
+
+    def _snapshot(self) -> tuple[dict[str, Any], dict[str, Card]]:
+        """Consistent pair of (backends, cards) copies under the rack lock."""
+        with self._lock:
+            return dict(self.backends), dict(self.cards)
 
     def replace_backend(self, name: str, backend: Any) -> Card:
         """Swap (or add) one member and rebuild its card; returns the new card."""
@@ -90,9 +103,10 @@ class Rack:
         touch: bool = True,
     ) -> dict[str, Any]:
         """Explicit search over this rack -> SearchAnswer wire dict."""
+        backends, cards = self._snapshot()
         return explicit_search(
-            self.backends,
-            self.cards,
+            backends,
+            cards,
             req,
             budget_s=budget_s,
             max_workers=max_workers,
@@ -101,21 +115,22 @@ class Rack:
 
     def status(self) -> dict[str, Any]:
         """Rack inventory: sorted backend names, card dicts, capability counts."""
-        cards = {
-            name: card.as_dict() for name, card in sorted(self.cards.items())
+        backends, cards = self._snapshot()
+        cards_dict = {
+            name: card.as_dict() for name, card in sorted(cards.items())
         }
         counts: dict[str, int] = {
-            "backends": len(self.backends),
-            "cards": len(self.cards),
+            "backends": len(backends),
+            "cards": len(cards),
         }
         for field_name in _CAPABILITY_FIELDS:
             counts[field_name] = sum(
                 1
-                for card in self.cards.values()
+                for card in cards.values()
                 if getattr(card, field_name, False)
             )
         return {
-            "backends": sorted(self.backends),
-            "cards": cards,
+            "backends": sorted(backends),
+            "cards": cards_dict,
             "counts": counts,
         }

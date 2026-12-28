@@ -1,11 +1,16 @@
 """tests/core/ltm/test_executor.py — contract tests for the parallel fan-out (L6)."""
 
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from memrack_core.ltm.executor import FanOut, fan_out
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_empty_jobs_returns_empty_fanout():
@@ -179,3 +184,78 @@ def test_result_slots_align_with_jobs_length():
     fan = fan_out([lambda: 1, lambda: 2, lambda: 3])
     assert len(fan.results) == 3
     assert fan.results == [1, 2, 3]
+
+
+def test_jobs_run_on_daemon_threads():
+    seen = []
+
+    def probe():
+        seen.append(threading.current_thread().daemon)
+        return "ok"
+
+    fan = fan_out(
+        [probe, lambda: threading.current_thread().daemon],
+        budget_s=2.0,
+        max_workers=2,
+    )
+    assert fan.results[0] == "ok"
+    assert seen == [True]
+    assert fan.results[1] is True
+
+
+def test_hung_job_does_not_block_process_exit():
+    script = (
+        "import threading\n"
+        "from memrack_core.ltm.executor import fan_out\n"
+        "release = threading.Event()\n"
+        "def hung():\n"
+        "    release.wait(30)\n"
+        "    return 'late'\n"
+        "fan = fan_out([hung, lambda: 'quick'], budget_s=0.05, max_workers=2)\n"
+        "assert fan.results == [None, 'quick'], fan.results\n"
+        "assert len(fan.errors) == 1, fan.errors\n"
+        "assert fan.errors[0]['index'] == 0, fan.errors\n"
+        "assert fan.errors[0]['timeout'] is True, fan.errors\n"
+    )
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - started
+        pytest.fail(
+            f"interpreter exit blocked by an abandoned job: alive after {elapsed:.1f}s"
+        )
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert elapsed < 6.0, f"interpreter exit blocked: {elapsed:.3f}s"
+
+
+def test_worker_exception_never_prints_a_traceback(capfd):
+    def boom():
+        raise RuntimeError("quiet boom")
+
+    fan = fan_out([boom, lambda: "ok"], budget_s=2.0)
+    captured = capfd.readouterr()
+    assert "Traceback" not in captured.err
+    assert "quiet boom" not in captured.err
+    assert fan.results == [None, "ok"]
+    assert [e["error"] for e in fan.errors] == ["RuntimeError: quiet boom"]
+
+
+def test_worker_system_exit_is_isolated_to_its_slot():
+    def quit_job():
+        raise SystemExit("bye")
+
+    fan = fan_out([quit_job, lambda: "ok"], budget_s=2.0)
+    assert fan.results == [None, "ok"]
+    assert len(fan.errors) == 1
+    err = fan.errors[0]
+    assert err["index"] == 0
+    assert err["timeout"] is False
+    assert err["error"] == "SystemExit: bye"

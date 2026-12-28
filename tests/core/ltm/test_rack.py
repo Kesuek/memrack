@@ -1,6 +1,8 @@
 """tests/core/ltm/test_rack.py — rack membership, cards, search and status (L6)."""
 
 import ast
+import sys
+import threading
 import time
 
 import pytest
@@ -220,6 +222,97 @@ def test_rack_search_with_real_base_db_is_repeatable(tmp_path):
     assert first["rack_status"]["base-db"]["modes"] == ["fts", "pointers"]
     assert status["cards"]["base-db"]["modes"] == ["fts", "pointers"]
     assert status["counts"]["write"] == 1
+
+
+def _run_with_fine_switching(body):
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        return body()
+    finally:
+        sys.setswitchinterval(old)
+
+
+def test_rack_status_never_sees_torn_backends_and_cards():
+    def body():
+        rack = Rack({"base-db": FakeBackend("base-db", ("fts",))})
+        stop = threading.Event()
+        failures = []
+
+        def reader():
+            while not stop.is_set() and not failures:
+                try:
+                    status = rack.status()
+                except Exception as exc:
+                    failures.append(f"status() raised {type(exc).__name__}: {exc}")
+                    return
+                if set(status["backends"]) != set(status["cards"]):
+                    failures.append(
+                        "torn status snapshot: backends=%r cards=%r"
+                        % (status["backends"], sorted(status["cards"]))
+                    )
+                    return
+                if status["counts"]["backends"] != len(status["backends"]):
+                    failures.append(f"counts mismatch: {status['counts']}")
+                    return
+
+        def writer(tag):
+            for i in range(120):
+                name = f"be-{tag}-{i}"
+                rack.replace_backend(name, FakeBackend(name, ("fts",)))
+
+        readers = [threading.Thread(target=reader, daemon=True) for _ in range(3)]
+        writers = [
+            threading.Thread(target=writer, args=(tag,), daemon=True)
+            for tag in range(3)
+        ]
+        for thread in readers + writers:
+            thread.start()
+        for thread in writers:
+            thread.join()
+        stop.set()
+        for thread in readers:
+            thread.join(timeout=2.0)
+        return list(failures)
+
+    failures = _run_with_fine_switching(body)
+    assert failures == [], failures[0]
+
+
+def test_rack_search_uses_frozen_backend_card_snapshot(monkeypatch):
+    import memrack_core.ltm.rack as rack_module
+
+    old = FakeBackend("base-db", ("fts",))
+    new = FakeBackend("base-db", ("fts", "pointers"))
+    rack = Rack({"base-db": old})
+    entered = threading.Event()
+    replaced = threading.Event()
+    seen = {}
+
+    def probe(backends, cards, req, **kwargs):
+        seen["backend_before"] = backends.get("base-db")
+        seen["modes_before"] = list(cards["base-db"].modes)
+        entered.set()
+        assert replaced.wait(2.0), "replacement did not run while search was active"
+        seen["backend_after"] = backends.get("base-db")
+        seen["modes_after"] = list(cards["base-db"].modes)
+        return {"backend": seen["backend_after"], "modes": seen["modes_after"]}
+
+    monkeypatch.setattr(rack_module, "explicit_search", probe)
+
+    def run():
+        seen["out"] = rack.search(SearchRequest(query="Relay", mode="all"), touch=False)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert entered.wait(2.0), "search never reached explicit_search"
+    rack.replace_backend("base-db", new)
+    replaced.set()
+    worker.join(timeout=3.0)
+    assert not worker.is_alive(), "search blocked behind the rack lock"
+    assert seen["modes_before"] == ["fts"]
+    assert seen["backend_after"] is old
+    assert seen["modes_after"] == ["fts"]
 
 
 def test_rack_module_has_no_hermes_or_legacy_imports():
