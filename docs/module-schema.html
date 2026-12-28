@@ -87,9 +87,9 @@
         <div class="group" style="flex:1 1 220px">
           <div class="gname">memrack_hermes/ (Katalog-Plugin)</div>
           <div class="mods">
-            <div class="mod soon"><div class="n">provider.py</div><div class="d">MemoryProvider-Bridge: prefetch/sync_turn/Tools → MemoryClient</div></div>
-            <div class="mod soon"><div class="n">context_engine.py</div><div class="d">ContextEngine-Plugin: select_context = WM, on_turn_complete = Ingest</div></div>
-            <div class="mod soon"><div class="n">__init__.py · plugin.yaml</div><div class="d">@plugin.tool-Deklarationen, Modus-Auflösung embedded|daemon</div></div>
+            <div class="mod done"><div class="n">provider.py</div><div class="d">MemoryProvider-Bridge: prefetch/sync_turn/Tools → MemoryClient</div></div>
+            <div class="mod done"><div class="n">context_engine.py</div><div class="d">ContextEngine-Plugin: select_context = WM, on_turn_complete = Ingest</div></div>
+            <div class="mod done"><div class="n">__init__.py · plugin.yaml</div><div class="d">@plugin.tool-Deklarationen, Modus-Auflösung embedded|daemon</div></div>
           </div>
         </div>
         <div class="group" style="flex:1 1 180px">
@@ -111,17 +111,17 @@
         <div class="group">
           <div class="gname">tools/ (agentenneutral)</div>
           <div class="mods">
-            <div class="mod soon"><div class="n">registry.py</div><div class="d">ToolSpecs (8 Built-ins) — Hermes-Schemas, MCP, REST speisen</div></div>
-            <div class="mod soon"><div class="n">namechain.py</div><div class="d">memrack__&lt;provider&gt;__&lt;tool&gt;, 64-Cap, fail-closed</div></div>
-            <div class="mod soon"><div class="n">mirror.py</div><div class="d">Tool-Mirror-Map, Dispatch zurück zum Provider</div></div>
+            <div class="mod done"><div class="n">registry.py</div><div class="d">ToolSpecs (8 Built-ins) — Hermes-Schemas, MCP, REST speisen</div></div>
+            <div class="mod done"><div class="n">namechain.py</div><div class="d">memrack__&lt;provider&gt;__&lt;tool&gt;, 64-Cap, fail-closed</div></div>
+            <div class="mod done"><div class="n">mirror.py</div><div class="d">Tool-Mirror-Map, Dispatch zurück zum Provider</div></div>
           </div>
         </div>
         <div class="group">
           <div class="gname">daemon/ (nur LTM)</div>
           <div class="mods">
-            <div class="mod soon"><div class="n">app.py · auth.py</div><div class="d">REST /v1/* (OpenAPI) + Loopback-Token 0600</div></div>
-            <div class="mod soon"><div class="n">jobs.py · store_migrate.py</div><div class="d">Job-Worker, Store-Migration mit Rollback</div></div>
-            <div class="mod soon"><div class="n">mcp.py · dashboard/</div><div class="d">MCP-Adapter (gleiche Registry), Web-UI liest metrics-Snapshot</div></div>
+            <div class="mod done"><div class="n">app.py · auth.py</div><div class="d">REST /v1/* (OpenAPI) + Loopback-Token 0600</div></div>
+            <div class="mod done"><div class="n">jobs.py · store_migrate.py</div><div class="d">Job-Worker, Store-Migration mit Rollback</div></div>
+            <div class="mod done"><div class="n">mcp.py · dashboard/</div><div class="d">MCP-Adapter (gleiche Registry), Web-UI liest metrics-Snapshot</div></div>
           </div>
         </div>
       </div>
@@ -133,7 +133,7 @@
     <div class="layer dashed">
       <div class="ltag"><b>L3</b> · Client — die Transportgrenze („Bus“ nach außen)</div>
       <div class="cols">
-        <div class="mod soon" style="flex:1 1 100%">
+        <div class="mod done" style="flex:1 1 100%">
           <div class="n">client.py</div>
           <div class="d"><code>MemoryClient</code>-Protokoll über Contracts: <code>LocalMemoryClient</code> (embedded, in-process) · <code>DaemonMemoryClient</code> (HTTP) · Modus <code>embedded | daemon | degraded</code> (ehrlich, kein stiller Zweit-Store)</div>
         </div>
@@ -146,10 +146,10 @@
     <div class="layer dashed">
       <div class="ltag"><b>L2</b> · Flows — reine Orchestratoren (kein YAML, keine Engine)</div>
       <div class="cols">
-        <div class="mod soon" style="flex:1 1 160px"><div class="n">explicit_search.py</div><div class="d">Scope → Routing → LTM-Suche → Antwort</div></div>
-        <div class="mod soon" style="flex:1 1 160px"><div class="n">automatic_recall.py</div><div class="d">Hints → gestufte Suche → WM publish</div></div>
-        <div class="mod soon" style="flex:1 1 160px"><div class="n">context_selection.py</div><div class="d">WM snapshot → Selektion → Tail-Block</div></div>
-        <div class="mod soon" style="flex:1 1 160px"><div class="n">maintenance.py</div><div class="d">Turn-Ende: decay → refresh → evict → ingest</div></div>
+        <div class="mod done" style="flex:1 1 160px"><div class="n">explicit_search.py</div><div class="d">Scope → Routing → LTM-Suche → Antwort</div></div>
+        <div class="mod done" style="flex:1 1 160px"><div class="n">automatic_recall.py</div><div class="d">Hints → gestufte Suche → WM publish</div></div>
+        <div class="mod done" style="flex:1 1 160px"><div class="n">context_selection.py</div><div class="d">WM snapshot → Selektion → Tail-Block</div></div>
+        <div class="mod done" style="flex:1 1 160px"><div class="n">maintenance.py</div><div class="d">Turn-Ende: decay → refresh → evict → ingest</div></div>
       </div>
     </div>
 
@@ -199,10 +199,10 @@
       <div class="layer wm">
         <div class="ltag"><b>L1 · WM</b> — Working Memory (abschaltbar; liest LTM nur via Contracts/Client-API)</div>
         <div class="mods">
-          <div class="mod w"><div class="n">pinboard.py</div><div class="d">Pinnwand: Eintrag, −1/Turn, Refresh nur durch frische Treffer, Eviction, Scope, Coverage</div></div>
-          <div class="mod w"><div class="n">recall.py</div><div class="d">automatischer Recall: Query-Aufbereitung → gestufte Suche → publish, Generation-Guard</div></div>
-          <div class="mod w"><div class="n">selection.py</div><div class="d">Snapshot → Dedupe → Priorität → Tokenbudget → Hysterese (4/1) → Tail-Block</div></div>
-          <div class="mod w"><div class="n">ops.py</div><div class="d">observe / recall / publish / snapshot / advance_turn / reset</div></div>
+          <div class="mod w done"><div class="n">pinboard.py</div><div class="d">Pinnwand: Eintrag, −1/Turn, Refresh nur durch frische Treffer, Eviction, Scope, Coverage</div></div>
+          <div class="mod w done"><div class="n">recall.py</div><div class="d">automatischer Recall: Query-Aufbereitung → gestufte Suche → publish, Generation-Guard</div></div>
+          <div class="mod w done"><div class="n">selection.py</div><div class="d">Snapshot → Dedupe → Priorität → Tokenbudget → Hysterese (4/1) → Tail-Block</div></div>
+          <div class="mod w done"><div class="n">ops.py</div><div class="d">observe / recall / publish / snapshot / advance_turn / reset</div></div>
         </div>
         <div class="ltag" style="margin-top:10px"><b>Grenze:</b> WM → LTM (einseitig, nur Such-/Client-API), LTM → WM verboten</div>
       </div>
