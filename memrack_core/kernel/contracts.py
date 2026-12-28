@@ -496,3 +496,203 @@ def union_modes(
             if mode not in seen:
                 seen[mode] = None
     return list(seen)
+
+
+# --- WM forms: Pin, Hint, SelectionPolicy, SelectionResult ------------------
+
+PIN_FIELDS: tuple[str, ...] = (
+    "ref",
+    "backend",
+    "content",
+    "source",
+    "activation",
+    "relevance",
+    "turn",
+    "tokens",
+)
+
+HINT_FIELDS: tuple[str, ...] = ("text", "keywords", "turn", "source")
+
+SELECTION_POLICY_FIELDS: tuple[str, ...] = (
+    "budget_tokens",
+    "max_items",
+    "enter_score",
+    "keep_score",
+    "hysteresis",
+    "max_snippet_chars",
+)
+
+SELECTION_RESULT_FIELDS: tuple[str, ...] = (
+    "selected",
+    "dropped",
+    "tail_block",
+    "tokens",
+    "budget_tokens",
+    "hysteresis_skips",
+    "deduped",
+)
+
+WM_ENTER_SCORE: int = 4
+WM_KEEP_SCORE: int = 1
+
+
+@dataclass
+class Pin:
+    """One working-memory pinboard entry (derived, never persisted)."""
+
+    ref: str = ""
+    backend: str = ""
+    content: str = ""
+    source: str = ""
+    activation: int = 0
+    relevance: float = 0.0
+    turn: int = 0
+    tokens: int = 0
+
+    def key(self) -> str:
+        return pin_key(self)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in PIN_FIELDS}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Pin":
+        payload = {name: data[name] for name in PIN_FIELDS if name in data}
+        return cls(**payload)
+
+
+@dataclass
+class Hint:
+    """Working-memory recall hint: bounded keywords extracted from observed text."""
+
+    text: str = ""
+    keywords: list[str] = field(default_factory=list)
+    turn: int = 0
+    source: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name in HINT_FIELDS:
+            value = getattr(self, name)
+            if name == "keywords":
+                value = list(value or [])
+            out[name] = value
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Hint":
+        payload = {name: data[name] for name in HINT_FIELDS if name in data}
+        if "keywords" in payload and payload["keywords"] is None:
+            payload["keywords"] = []
+        return cls(**payload)
+
+
+@dataclass(frozen=True)
+class SelectionPolicy:
+    """Thresholds and budget of the WM context selection (hysteresis default 4/1)."""
+
+    budget_tokens: int = 300
+    max_items: int = 8
+    enter_score: int = WM_ENTER_SCORE
+    keep_score: int = WM_KEEP_SCORE
+    hysteresis: bool = True
+    max_snippet_chars: int = 240
+
+    def as_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in SELECTION_POLICY_FIELDS}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SelectionPolicy":
+        payload = {name: data[name] for name in SELECTION_POLICY_FIELDS if name in data}
+        return cls(**payload)
+
+    @classmethod
+    def from_config(cls, config: Any) -> "SelectionPolicy":
+        """Read the wm config section (WmConfig, Config, mapping or None) with defaults."""
+        section: Any = config
+        if isinstance(config, Mapping):
+            nested = config.get("wm")
+            section = nested if isinstance(nested, Mapping) else config
+        elif config is not None:
+            section = getattr(config, "wm", config)
+
+        def pick(name: str, default: Any) -> Any:
+            if isinstance(section, Mapping):
+                value = section.get(name, default)
+            else:
+                value = getattr(section, name, default)
+            return default if value is None else value
+
+        return cls(
+            budget_tokens=int(pick("budget_tokens", cls.budget_tokens)),
+            max_items=int(pick("max_items", cls.max_items)),
+            enter_score=int(pick("enter_score", cls.enter_score)),
+            keep_score=int(pick("keep_score", cls.keep_score)),
+            hysteresis=bool(pick("hysteresis", cls.hysteresis)),
+            max_snippet_chars=int(pick("max_snippet_chars", cls.max_snippet_chars)),
+        )
+
+
+@dataclass
+class SelectionResult:
+    """Outcome of WM context selection: kept pins, dropped pins with reasons, tail block."""
+
+    selected: list[Pin] = field(default_factory=list)
+    dropped: list[dict[str, Any]] = field(default_factory=list)
+    tail_block: str = ""
+    tokens: int = 0
+    budget_tokens: int = 0
+    hysteresis_skips: int = 0
+    deduped: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name in SELECTION_RESULT_FIELDS:
+            value = getattr(self, name)
+            if name == "selected":
+                value = [
+                    pin.as_dict() if isinstance(pin, Pin)
+                    else (dict(pin) if isinstance(pin, Mapping) else pin)
+                    for pin in (value or [])
+                ]
+            elif name == "dropped":
+                value = [
+                    dict(item) if isinstance(item, Mapping) else item
+                    for item in (value or [])
+                ]
+            out[name] = value
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SelectionResult":
+        payload = {name: data[name] for name in SELECTION_RESULT_FIELDS if name in data}
+        if "selected" in payload:
+            selected = payload["selected"]
+            if selected is None:
+                payload["selected"] = []
+            elif isinstance(selected, list):
+                payload["selected"] = [
+                    Pin.from_dict(pin) if isinstance(pin, Mapping) else pin
+                    for pin in selected
+                ]
+        if "dropped" in payload:
+            dropped = payload["dropped"]
+            if dropped is None:
+                payload["dropped"] = []
+            elif isinstance(dropped, list):
+                payload["dropped"] = [
+                    dict(item) if isinstance(item, Mapping) else item
+                    for item in dropped
+                ]
+        return cls(**payload)
+
+
+def pin_key(pin: "Pin | Mapping[str, Any]") -> str:
+    """Pin identity: its ref when set, otherwise the hit_key law (backend-anchored)."""
+    if isinstance(pin, Mapping):
+        ref = str(pin.get("ref") or "")
+    else:
+        ref = str(getattr(pin, "ref", "") or "")
+    if ref:
+        return ref
+    return hit_key(pin)

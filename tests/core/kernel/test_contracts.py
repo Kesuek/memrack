@@ -11,24 +11,35 @@ from memrack_core.kernel.contracts import (
     ANSWER_FIELDS,
     CARD_FIELDS,
     DEFAULT_LIMIT,
+    HINT_FIELDS,
     HIT_FIELDS,
     INGEST_JOB_FIELDS,
     INGEST_STATES,
     MAX_LIMIT,
     MIN_LIMIT,
     MODE_ALL,
+    PIN_FIELDS,
     SCOPE_FIELDS,
+    SELECTION_POLICY_FIELDS,
+    SELECTION_RESULT_FIELDS,
+    WM_ENTER_SCORE,
+    WM_KEEP_SCORE,
     Card,
     ContractError,
+    Hint,
     Hit,
     IngestJob,
+    Pin,
     ScopeKey,
     SearchAnswer,
     SearchRequest,
+    SelectionPolicy,
+    SelectionResult,
     estimate_tokens,
     hit_key,
     hit_tokens,
     jaccard,
+    pin_key,
     query_tokens,
     union_modes,
     utc_now_iso,
@@ -365,3 +376,129 @@ def test_scope_key_rejects_control_chars_at_edges_before_strip():
         ScopeKey(session="tenant\x85")
     with pytest.raises(ContractError):
         ScopeKey(profile="tenant\t")
+
+
+# --- WM forms: Pin, Hint, SelectionPolicy, SelectionResult ------------------
+
+
+def test_pin_wire_keys_and_defaults():
+    assert PIN_FIELDS == (
+        "ref", "backend", "content", "source",
+        "activation", "relevance", "turn", "tokens",
+    )
+    pin = Pin(ref="base-db:t1", backend="base-db", content="relay port 443",
+              source="fts", activation=10, relevance=0.5, turn=3, tokens=5)
+    d = pin.as_dict()
+    assert list(d) == list(PIN_FIELDS)
+    assert d["ref"] == "base-db:t1"
+    assert d["activation"] == 10
+    assert d["relevance"] == 0.5
+    assert d["turn"] == 3
+    assert d["tokens"] == 5
+    # defaults of a bare Pin: non-None scalars are emitted
+    bare = Pin().as_dict()
+    assert bare["ref"] == "" and bare["activation"] == 0 and bare["relevance"] == 0.0
+
+
+def test_pin_roundtrip_and_none_as_null():
+    pin = Pin(ref="vec:sources/a.md#c1", backend="vec", content="chunk",
+              source="vec", activation=7, relevance=0.91, turn=2, tokens=12)
+    back = Pin.from_dict(pin.as_dict())
+    assert back == pin
+    tolerant = Pin.from_dict({"ref": "r", "backend": "b", "bogus": 1})
+    assert tolerant.ref == "r" and not hasattr(tolerant, "bogus")
+    # None fields are written as null, never dropped
+    nulled = Pin(ref="r", content=None).as_dict()
+    assert list(nulled) == list(PIN_FIELDS)
+    assert nulled["content"] is None
+
+
+def test_pin_key_prefers_ref_and_falls_back_to_hit_key():
+    assert pin_key(Pin(ref="base-db:t1", backend="base-db", content="x")) == "base-db:t1"
+    # no ref -> hit_key law (backend + content)
+    assert pin_key(Pin(backend="base-db", content="x")) == "base-db:content:x"
+    assert pin_key({"backend": "vec", "target": "t2"}) == "vec:t2"
+    assert pin_key({"backend": "vec", "content": "c"}) == "vec:content:c"
+    assert Pin(ref="base-db:t1").key() == "base-db:t1"
+    # identity of a Pin without ref matches hit_key of a Hit with the same fields
+    assert pin_key(Pin(backend="a", content="c")) == hit_key(Hit(backend="a", content="c"))
+
+
+def test_hint_wire_and_roundtrip():
+    assert HINT_FIELDS == ("text", "keywords", "turn", "source")
+    hint = Hint(text="relay port", keywords=["relay", "port"], turn=4, source="observe")
+    d = hint.as_dict()
+    assert list(d) == list(HINT_FIELDS)
+    assert d["keywords"] == ["relay", "port"]
+    assert Hint.from_dict(d) == hint
+    assert Hint.from_dict({"text": "x", "keywords": None}).keywords == []
+    assert Hint.from_dict({"text": "x", "unknown": 1}).text == "x"
+    assert Hint(text=None).as_dict()["text"] is None  # None -> null
+
+
+def test_selection_policy_defaults_and_roundtrip():
+    assert SELECTION_POLICY_FIELDS == (
+        "budget_tokens", "max_items", "enter_score", "keep_score",
+        "hysteresis", "max_snippet_chars",
+    )
+    assert WM_ENTER_SCORE == 4 and WM_KEEP_SCORE == 1
+    p = SelectionPolicy()
+    assert p.budget_tokens == 300
+    assert p.max_items == 8
+    assert p.enter_score == 4
+    assert p.keep_score == 1
+    assert p.hysteresis is True
+    assert p.max_snippet_chars == 240
+    d = p.as_dict()
+    assert list(d) == list(SELECTION_POLICY_FIELDS)
+    assert SelectionPolicy.from_dict(d) == p
+    custom = SelectionPolicy(budget_tokens=50, max_items=2, enter_score=6,
+                             keep_score=2, hysteresis=False, max_snippet_chars=40)
+    assert SelectionPolicy.from_dict(custom.as_dict()) == custom
+    assert SelectionPolicy.from_dict({"budget_tokens": 9}).max_items == 8
+
+
+def test_selection_policy_from_config_wm_section():
+    from memrack_core.kernel.config import Config, WmConfig
+
+    defaults = SelectionPolicy.from_config(WmConfig())
+    assert defaults == SelectionPolicy()
+    cfg = Config(wm=WmConfig(budget_tokens=120, max_items=3, enter_score=6,
+                             keep_score=2, max_snippet_chars=80))
+    from_full = SelectionPolicy.from_config(cfg)
+    assert from_full.budget_tokens == 120
+    assert from_full.max_items == 3
+    assert from_full.enter_score == 6
+    assert from_full.keep_score == 2
+    assert from_full.max_snippet_chars == 80
+    assert SelectionPolicy.from_config({"wm": {"budget_tokens": 77}}).budget_tokens == 77
+    assert SelectionPolicy.from_config(None) == SelectionPolicy()
+
+
+def test_selection_result_wire_roundtrip():
+    assert SELECTION_RESULT_FIELDS == (
+        "selected", "dropped", "tail_block", "tokens", "budget_tokens",
+        "hysteresis_skips", "deduped",
+    )
+    pin = Pin(ref="base-db:t1", backend="base-db", content="relay", activation=8,
+              relevance=0.4, tokens=3)
+    res = SelectionResult(
+        selected=[pin],
+        dropped=[{"ref": "base-db:t2", "reason": "budget"}],
+        tail_block="- [base-db] relay",
+        tokens=3,
+        budget_tokens=300,
+        hysteresis_skips=1,
+        deduped=2,
+    )
+    d = res.as_dict()
+    assert list(d) == list(SELECTION_RESULT_FIELDS)
+    assert d["selected"][0]["ref"] == "base-db:t1"
+    assert d["dropped"] == [{"ref": "base-db:t2", "reason": "budget"}]
+    back = SelectionResult.from_dict(d)
+    assert back.selected[0] == pin
+    assert back.dropped == [{"ref": "base-db:t2", "reason": "budget"}]
+    assert back.tokens == 3 and back.budget_tokens == 300
+    assert back.hysteresis_skips == 1 and back.deduped == 2
+    assert SelectionResult.from_dict({"selected": None, "bogus": 1}).selected == []
+    assert SelectionResult(tail_block=None).as_dict()["tail_block"] is None
