@@ -25,6 +25,14 @@ OpenAI-compatible endpoint on request, or an injected embedder).
 it is missing — or the embedder does not answer — the backend initializes
 honestly with NO carried mode and reports the gap on its card.
 
+Known limit (documented, not built): chunk ids are allocated as `MAX(id)+1`
+under the process-local store lock. That is only safe while ONE process writes
+this store — two processes on the same store can pick the same id, and
+`INSERT OR REPLACE` would then silently overwrite a foreign `vecchunks` row.
+The ingest queue's single-claim gate does not extend across processes: the
+limit is covered by the deployment's one-writer-per-store assumption, not by
+code here.
+
 Capabilities: search ("vec"), get, add_source/ingest_status/remove_source,
 touch. No write, no put.
 """
@@ -187,7 +195,8 @@ class VecBackend(MemrackBackend):
         "an INDEPENDENT corpus — only what was ingested here is in; text "
         "sources only (pdf extraction is not wired); requires a reachable "
         "embedder and the optional sqlite-vec engine; the card carries no "
-        "mode when either is missing"
+        "mode when either is missing; chunk id allocation is only "
+        "collision-free inside ONE process per store"
     )
     search_modes = ("vec",)
     built_in = True
@@ -260,9 +269,11 @@ class VecBackend(MemrackBackend):
         """Insert one embedded batch for `chunks[start:]`; returns replaced rows.
 
         `start == 0` replaces the whole source first (old chunks, their heat
-        rows, orphan embeddings). The caller holds `store_lock()` and owns the
-        transaction — no commit here, so batch rows and the queue checkpoint
-        commit atomically. `sqlite_vec` is imported lazily.
+        rows, orphan embeddings); an empty vector list at `start == 0` is the
+        discard call (clears the source, writes nothing). The caller holds
+        `store_lock()` and owns the transaction — no commit here, so batch rows
+        and the queue checkpoint commit atomically. `sqlite_vec` is imported
+        lazily.
         """
         import sqlite_vec
 

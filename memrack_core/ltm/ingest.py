@@ -29,7 +29,9 @@ small PUBLIC coupling surface (no private attributes, no chunk logic):
   lost its text snapshot.
 - `write_source_batch(conn, source_ref, chunks, vectors, start) -> int` —
   insert one embedded batch for `[start:]`; replaces the source's old chunks
-  at `start == 0`. The caller owns the transaction.
+  at `start == 0`. An EMPTY batch at `start == 0` is the discard call (used
+  when a checkpoint is rejected): it clears the source's partial rows without
+  writing new ones. The caller owns the transaction.
 - `finalize_source(conn, source_ref, text)` — completion bookkeeping (dedupe
   marker, orphan cleanup). The caller owns the transaction.
 
@@ -46,11 +48,41 @@ synchronous and never touches the queue.
 `claim_fn` is the injectable claim seam (a callable returning a job dict or
 None) — tests park the claim gate by assigning `claim_fn`, never by patching
 private attributes; `auto_start` controls whether `enqueue` wakes the worker.
+
+Resume contract (chunk identity): the checkpoint (`idx_meta` key
+`src_progress:<source_ref>`) stores `{done, total, job, fingerprint}` where
+`fingerprint = manifest_fingerprint(chunks)` hashes every prepared chunk by
+index (`[(index, chunk_sha256), ...]`). Resume is taken ONLY when job id,
+`total` AND fingerprint all match the freshly prepared chunks; any other
+checkpoint (foreign job, stale total, missing/foreign fingerprint) is dropped
+together with the source's partial rows (an empty batch-0 `write_source_batch`
+call = the Replacement-Law) and the source restarts from chunk 0. No legacy
+migration: a checkpoint without a fingerprint is discarded by construction.
+
+Stuck law (one truth): `running_job_is_stuck(updated_at, worker_live=...)` is
+the only decision whether a `running` row is abandoned:
+`worker_live is False` -> stuck at any age (startup recovery: no worker left
+to finish it); `worker_live is True` -> stuck only when the row is older than
+`STALE_RUNNING_S` (an unparseable timestamp is never stale). `requeue_stuck_running`
+and the enqueue gate both call this one function; enqueue conservatively
+assumes `worker_live=True` (another process may own the row) so only an
+age-stale `running` row is replaced by a fresh `queued` one.
+`run_worker()` counts as a live worker while it loops (not just the background
+thread): a direct `run_worker()` cycle sweep must never requeue a fresh row
+held by another worker. Claiming stays atomic — the UPDATE re-checks
+`state='queued'` so two workers racing for the same row leave exactly one
+winner; the UNIQUE `source_ref` keeps one job per source.
+
+Known limit (documented, not built): chunk id allocation uses `MAX(id)+1` in
+the vec store and is only safe inside one process holding the store lock —
+two processes writing the same store can collide and `INSERT OR REPLACE`
+silently overwrites a foreign chunk row.
 """
 
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import sqlite3
 import threading
@@ -72,6 +104,8 @@ __all__ = [
     "ingest_async_enabled",
     "ingest_status",
     "job_age_seconds",
+    "manifest_fingerprint",
+    "running_job_is_stuck",
 ]
 
 _LOG = get_logger("ltm.ingest")
@@ -136,6 +170,36 @@ def job_age_seconds(ts: Any) -> float | None:
     return None
 
 
+def running_job_is_stuck(updated_at: Any, *, worker_live: bool) -> bool:
+    """The ONE rule: is a 'running' ingest row abandoned?
+
+    Order: a dead worker makes every running row stuck at any age (nobody is
+    left to finish it). With a live worker only rows untouched for more than
+    STALE_RUNNING_S seconds are stuck — a live job refreshes `updated_at` per
+    batch and is never stomped. A foreign/unparseable timestamp is never
+    called stale while the worker is live.
+    """
+    if not worker_live:
+        return True
+    age = job_age_seconds(updated_at)
+    return age is not None and age > STALE_RUNNING_S
+
+
+def manifest_fingerprint(chunks: Any) -> str:
+    """Deterministic sha256 over the chunk manifest `[(index, chunk_sha256), ...]`.
+
+    A checkpoint resumes only when this fingerprint still matches the freshly
+    prepared chunks: a changed source with the same chunk count invalidates
+    the old boundary.
+    """
+    manifest = [
+        [index, hashlib.sha256(str(chunk).encode("utf-8", "replace")).hexdigest()]
+        for index, chunk in enumerate(chunks)
+    ]
+    payload = json.dumps(manifest, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
 def _job_wire(row: Any) -> dict[str, Any]:
     (
         jid,
@@ -187,6 +251,8 @@ class IngestQueue:
         self.auto_start = bool(auto_start)
         self._attempts: dict[int, int] = {}
         self._worker: threading.Thread | None = None
+        self._active_runs = 0
+        self._runs_lock = threading.Lock()
         self._worker_stop = threading.Event()
         self._worker_start_lock = threading.Lock()
 
@@ -261,24 +327,28 @@ class IngestQueue:
         now = self._now()
         with self.backend.store_lock():
             prior = conn.execute(
-                "SELECT id, state, COALESCE(chunks_done, 0), COALESCE(chunks_total, 0)"
-                " FROM ingest_jobs WHERE source_ref = ?",
+                "SELECT id, state, COALESCE(chunks_done, 0), COALESCE(chunks_total, 0),"
+                " updated_at FROM ingest_jobs WHERE source_ref = ?",
                 (ref,),
             ).fetchone()
             if prior is not None and prior[1] == "running":
-                # A live worker holds this row: replacing it would orphan its
-                # later UPDATEs. The caller gets "running" and retries later.
-                queue_len = conn.execute(
-                    "SELECT COUNT(*) FROM ingest_jobs WHERE state = 'queued'"
-                ).fetchone()[0]
-                return {
-                    "status": "running",
-                    "source_ref": ref,
-                    "job_id": int(prior[0]),
-                    "chunks_total": int(prior[3]),
-                    "chunks_done": int(prior[2]),
-                    "queue_len": int(queue_len),
-                }
+                # Enqueue cannot see another process's worker: assume the row is
+                # live until its age passes STALE_RUNNING_S (the staleness
+                # branch of the one stuck law), else it stays 'running' forever.
+                if not running_job_is_stuck(prior[4], worker_live=True):
+                    # A live worker holds this row: replacing it would orphan
+                    # its later UPDATEs. The caller gets "running" and retries.
+                    queue_len = conn.execute(
+                        "SELECT COUNT(*) FROM ingest_jobs WHERE state = 'queued'"
+                    ).fetchone()[0]
+                    return {
+                        "status": "running",
+                        "source_ref": ref,
+                        "job_id": int(prior[0]),
+                        "chunks_total": int(prior[3]),
+                        "chunks_done": int(prior[2]),
+                        "queue_len": int(queue_len),
+                    }
             conn.execute(
                 "INSERT OR REPLACE INTO ingest_jobs(source_ref, path, text,"
                 " chunk_chars, chunk_overlap, state, chunks_done, chunks_total,"
@@ -359,27 +429,26 @@ class IngestQueue:
             }
 
     def requeue_stuck_running(self, *, worker_live: bool | None = None) -> int:
-        """'running' rows without a living worker go back to 'queued'.
+        """'running' rows the stuck law calls abandoned go back to 'queued'.
 
-        Without a living worker (initialize recovery) every running row is
-        abandoned by construction. With a live worker only rows untouched for
-        more than STALE_RUNNING_S seconds are swept — a live job refreshes
-        `updated_at` per batch and is never stomped.
+        `worker_live` defaults to `_worker_alive()` (background thread OR a
+        direct `run_worker()` loop). See `running_job_is_stuck` for the one
+        rule; startup recovery passes `worker_live=False`.
         """
         conn = self.backend.queue_store()
         if conn is None:
             return 0
         if worker_live is None:
-            worker_live = self._worker is not None and self._worker.is_alive()
+            worker_live = self._worker_alive()
         with self.backend.store_lock():
             rows = conn.execute(
                 "SELECT id, updated_at FROM ingest_jobs WHERE state = 'running'"
             ).fetchall()
-            ids = []
-            for jid, updated_at in rows:
-                age = job_age_seconds(updated_at)
-                if not worker_live or (age is not None and age > STALE_RUNNING_S):
-                    ids.append(jid)
+            ids = [
+                jid
+                for jid, updated_at in rows
+                if running_job_is_stuck(updated_at, worker_live=worker_live)
+            ]
             if not ids:
                 return 0
             conn.executemany(
@@ -443,33 +512,58 @@ class IngestQueue:
 
     # ── worker internals ──
 
-    def _checkpoint_done(self, job_id: int, ref: str, total: int) -> int:
+    def _checkpoint_done(
+        self, job_id: int, ref: str, total: int, fingerprint: str
+    ) -> int:
         """Committed chunks of a previous attempt of THIS job (resume boundary).
 
-        Trusted only when the checkpoint names this job id AND matches the
-        freshly derived chunk count — a replaced job or changed content renders
-        the old boundary meaningless (fresh start; the batch-0 replace deletes
-        the stale partial rows).
+        Trusted only when the checkpoint names this job id, matches the
+        freshly derived chunk count AND the chunk-manifest fingerprint — a
+        replaced job or changed content renders the old boundary meaningless.
+        Any rejected checkpoint (foreign job, stale total, missing/foreign
+        fingerprint, unreadable value) is discarded in ONE transaction that
+        also clears the source's partial rows (empty batch-0 replace, the
+        Replacement-Law) so the restarted run never mixes old and new chunks.
+        A missing checkpoint is a plain fresh start (batch 0 replaces there).
         """
         conn = self._store()
         with self.backend.store_lock():
             row = conn.execute(
                 "SELECT value FROM idx_meta WHERE key = ?", (_PROGRESS_PREFIX + ref,)
             ).fetchone()
-        try:
-            checkpoint = json.loads(row[0]) if row else None
-        except (TypeError, ValueError):
+            if row is None:
+                return 0
             checkpoint = None
-        if not isinstance(checkpoint, dict) or checkpoint.get("job") != job_id:
+            try:
+                checkpoint = json.loads(row[0])
+            except (TypeError, ValueError):
+                checkpoint = None
+            valid = False
+            done = 0
+            if isinstance(checkpoint, dict) and checkpoint.get("job") == job_id:
+                try:
+                    done = int(checkpoint.get("done") or 0)
+                    ck_total = int(checkpoint.get("total") or 0)
+                except (TypeError, ValueError):
+                    done = 0
+                ck_fp = checkpoint.get("fingerprint")
+                valid = (
+                    ck_total == total
+                    and isinstance(ck_fp, str)
+                    and bool(ck_fp)
+                    and ck_fp == fingerprint
+                    and 0 <= done <= total
+                )
+            if valid:
+                return done
+            # Rejected checkpoint: drop it and the stale partial rows in one
+            # transaction before the restarted run embeds anything.
+            self.backend.write_source_batch(conn, ref, [], [], 0)
+            conn.execute(
+                "DELETE FROM idx_meta WHERE key = ?", (_PROGRESS_PREFIX + ref,)
+            )
+            conn.commit()
             return 0
-        try:
-            done = int(checkpoint.get("done") or 0)
-            ck_total = int(checkpoint.get("total") or 0)
-        except (TypeError, ValueError):
-            return 0
-        if ck_total != total or not (0 <= done <= total):
-            return 0
-        return done
 
     def _commit_batch(
         self,
@@ -479,6 +573,7 @@ class IngestQueue:
         vectors: list[list[float]],
         start: int,
         total: int,
+        fingerprint: str,
     ) -> None:
         """One committed transaction: batch rows + checkpoint + job counters."""
         backend = self.backend
@@ -490,7 +585,14 @@ class IngestQueue:
                 "INSERT OR REPLACE INTO idx_meta(key, value) VALUES(?, ?)",
                 (
                     _PROGRESS_PREFIX + ref,
-                    json.dumps({"done": end, "total": total, "job": job_id}),
+                    json.dumps(
+                        {
+                            "done": end,
+                            "total": total,
+                            "job": job_id,
+                            "fingerprint": fingerprint,
+                        }
+                    ),
                 ),
             )
             conn.execute(
@@ -589,7 +691,8 @@ class IngestQueue:
                 self._finish_empty(job_id)
                 return
             total = len(chunks)
-            done = self._checkpoint_done(job_id, ref, total)
+            fingerprint = manifest_fingerprint(chunks)
+            done = self._checkpoint_done(job_id, ref, total, fingerprint)
             with backend.store_lock():
                 conn.execute(
                     "UPDATE ingest_jobs SET chunks_total = ?, chunks_done = ?,"
@@ -606,13 +709,28 @@ class IngestQueue:
                         "embedding count mismatch: %d != %d"
                         % (len(vectors), len(window))
                     )
-                self._commit_batch(job_id, ref, chunks, vectors, start, total)
+                self._commit_batch(
+                    job_id, ref, chunks, vectors, start, total, fingerprint
+                )
         except Exception as exc:
             self._attempt_fail(job, "%s: %s" % (type(exc).__name__, exc))
             return
         self._finalize(job_id, ref, text, total)
 
     # ── worker loop / thread lifecycle ──
+
+    def _worker_alive(self) -> bool:
+        """True when a worker thread OR a direct `run_worker()` loop is active.
+
+        A direct `run_worker()` call on the caller's thread is a live worker
+        too: treating it as dead made its cycle sweep requeue fresh rows held
+        by other workers (double processing of the same source_ref).
+        """
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            return True
+        with self._runs_lock:
+            return self._active_runs > 0
 
     def run_worker(self, *, stop: threading.Event | None = None, max_jobs: int | None = None) -> dict[str, int]:
         """Drain the queue: sweep, claim, process, repeat; returns `{"processed": n}`.
@@ -622,25 +740,33 @@ class IngestQueue:
         """
         stop_event = stop if stop is not None else self._worker_stop
         processed = 0
-        while not stop_event.is_set():
-            self.requeue_stuck_running()
-            claim = self.claim_fn or self.claim_next
-            job = claim()
-            if job is None:
-                break
-            try:
-                self.process_job(job)
-            except Exception as exc:  # one job must never kill the worker
-                _LOG.warning(
-                    "ingest: job %s crashed out of band: %s: %s",
-                    job.get("id"),
-                    type(exc).__name__,
-                    exc,
-                )
-                self._attempt_fail(job, "worker crash: %s: %s" % (type(exc).__name__, exc))
-            processed += 1
-            if max_jobs is not None and processed >= max_jobs:
-                break
+        with self._runs_lock:
+            self._active_runs += 1
+        try:
+            while not stop_event.is_set():
+                self.requeue_stuck_running()
+                claim = self.claim_fn or self.claim_next
+                job = claim()
+                if job is None:
+                    break
+                try:
+                    self.process_job(job)
+                except Exception as exc:  # one job must never kill the worker
+                    _LOG.warning(
+                        "ingest: job %s crashed out of band: %s: %s",
+                        job.get("id"),
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._attempt_fail(
+                        job, "worker crash: %s: %s" % (type(exc).__name__, exc)
+                    )
+                processed += 1
+                if max_jobs is not None and processed >= max_jobs:
+                    break
+        finally:
+            with self._runs_lock:
+                self._active_runs -= 1
         return {"processed": processed}
 
     def _worker_loop(self) -> None:

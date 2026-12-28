@@ -14,6 +14,7 @@ C7: re-ingest of the same source_ref replaces the queued row.
 """
 
 import hashlib
+import json
 import pathlib
 import sqlite3
 import threading
@@ -36,6 +37,8 @@ from memrack_core.ltm.ingest import (
     ingest_async_enabled,
     ingest_status,
     job_age_seconds,
+    manifest_fingerprint,
+    running_job_is_stuck,
 )
 
 _LEGACY_COLUMNS = [
@@ -156,7 +159,9 @@ class FakeIngestBackend:
                 " VALUES(?, ?, ?, ?)",
                 (source_ref, start + offset, chunk, repr(vector)),
             )
-        self.batches.append((source_ref, start, len(vectors)))
+        if vectors:
+            # an empty start-0 call is a discard (Replacement-Law), not a batch
+            self.batches.append((source_ref, start, len(vectors)))
         return replaced
 
     def finalize_source(self, conn, source_ref, text):
@@ -376,6 +381,23 @@ def test_enqueue_while_running_answers_running_instead_of_orphaning():
     assert backend.job_row(jid) == ("running", 4, 9, None, "old")
 
 
+def test_enqueue_replaces_a_stale_running_row():
+    backend = FakeIngestBackend()
+    jid = _plant_job(
+        backend, ref="wiki:stale.md", state="running", text="old", done=4, total=9,
+        updated=_stamp_ago(STALE_RUNNING_S + 300),
+    )
+    q = _queue(backend, auto_start=False)
+    out = q.enqueue("wiki:stale.md", text="new", chunks_est=7)
+    assert out["status"] == "queued"
+    assert out["job_id"] != jid
+    assert out["queue_len"] == 1
+    assert backend.job_row(out["job_id"]) == ("queued", 0, 7, None, "new")
+    assert backend.queue_store().execute(
+        "SELECT COUNT(*) FROM ingest_jobs WHERE source_ref = 'wiki:stale.md'"
+    ).fetchone()[0] == 1
+
+
 def test_enqueue_drops_a_stale_checkpoint():
     backend = FakeIngestBackend()
     backend.queue_store().execute(
@@ -491,6 +513,68 @@ def test_requeue_ignores_queued_and_terminal_rows():
     _plant_job(backend, ref="wiki:f.md", state="failed", text=None, error="x")
     q = _queue(backend, auto_start=False)
     assert q.requeue_stuck_running(worker_live=False) == 0
+
+
+def test_running_job_stuck_law_is_one_rule():
+    fresh = _stamp_ago(30)
+    stale = _stamp_ago(STALE_RUNNING_S + 300)
+    assert running_job_is_stuck(fresh, worker_live=False) is True
+    assert running_job_is_stuck(fresh, worker_live=True) is False
+    assert running_job_is_stuck(stale, worker_live=True) is True
+    assert running_job_is_stuck(stale, worker_live=False) is True
+    assert running_job_is_stuck("not-a-stamp", worker_live=True) is False
+    assert running_job_is_stuck("not-a-stamp", worker_live=False) is True
+    assert running_job_is_stuck(None, worker_live=True) is False
+
+
+def test_run_worker_never_requeues_a_fresh_row_of_another_worker():
+    backend = FakeIngestBackend()
+    jid = _plant_job(
+        backend, ref="wiki:busy.md", state="running", text="held", done=1, total=2,
+        updated=_stamp_ago(30),
+    )
+    q = _queue(backend, auto_start=False)
+    assert q.run_worker() == {"processed": 0}
+    assert backend.job_row(jid)[0] == "running"
+    assert backend.chunks_of("wiki:busy.md") == []
+
+
+def test_run_worker_requeues_a_stale_row_of_a_live_worker():
+    backend = FakeIngestBackend()
+    jid = _plant_job(
+        backend, ref="wiki:stale.md", state="running", text=_text(2), done=0, total=2,
+        updated=_stamp_ago(STALE_RUNNING_S + 300),
+    )
+    q = _queue(backend, auto_start=False)
+    assert q.run_worker() == {"processed": 1}
+    assert backend.job_row(jid)[0] == "done"
+    assert [c for c, _ in backend.chunks_of("wiki:stale.md")] == [0, 1]
+
+
+def test_two_workers_claiming_the_same_job_exactly_one_wins():
+    backend = FakeIngestBackend(batch=2)
+    q1 = _queue(backend, auto_start=False)
+    q2 = _queue(backend, auto_start=False)
+    out = q1.enqueue("wiki:race.md", text=_text(3), chunks_est=3)
+    barrier = threading.Barrier(2)
+    results = []
+    results_lock = threading.Lock()
+
+    def claim(queue):
+        barrier.wait(timeout=5.0)
+        job = queue.claim_next()
+        with results_lock:
+            results.append(job)
+
+    threads = [threading.Thread(target=claim, args=(q,)) for q in (q1, q2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+    winners = [job for job in results if job is not None]
+    assert len(winners) == 1
+    assert winners[0]["id"] == out["job_id"]
+    assert backend.job_row(out["job_id"])[0] == "running"
 
 
 def test_shutdown_never_forgets_a_worker_that_still_runs():
@@ -652,7 +736,6 @@ def test_checkpoint_survives_an_attempt_failure_and_resume_continues():
     backend = FakeIngestBackend(batch=2, embedder=embed)
     q = _queue(backend, auto_start=False)
     out = q.enqueue("wiki:r.md", text=_text(5), chunks_est=5)
-    assert q.claim_next() is not None  # a crashed worker left the row 'running'
     # attempt 1: batch 0 commits (2 chunks), batch 1 fails -> back to queued
     q.run_worker(max_jobs=1)
     row = backend.job_row(out["job_id"])
@@ -660,7 +743,12 @@ def test_checkpoint_survives_an_attempt_failure_and_resume_continues():
     assert row[1] == 2 and row[2] == 5
     assert row[3].startswith("attempt 1/3 failed: RuntimeError: embedder down")
     checkpoint = backend.meta("src_progress:wiki:r.md")
-    assert checkpoint == '{"done": 2, "total": 5, "job": %d}' % out["job_id"]
+    assert json.loads(checkpoint) == {
+        "done": 2,
+        "total": 5,
+        "job": out["job_id"],
+        "fingerprint": manifest_fingerprint(_text(5).split("\n")),
+    }
     assert [c for c, _ in backend.chunks_of("wiki:r.md")] == [0, 1]
 
     # attempt 2: resumes at chunk 2 (no re-embed of 0..1), completes all 5
@@ -699,6 +787,67 @@ def test_checkpoint_with_a_stale_total_is_ignored():
     q.run_worker()
     assert backend.batches[0] == ("wiki:r.md", 0, 2)
     assert backend.job_row(out["job_id"])[0] == "done"
+
+
+def test_resume_with_changed_manifest_restarts_from_zero(tmp_path):
+    doc = tmp_path / "doc.md"
+    doc.write_text(_text(5, "ALFA"), encoding="utf-8")
+    embed = _EmbedLog(fail_calls={2})
+    backend = FakeIngestBackend(batch=2, embedder=embed)
+    q = _queue(backend, auto_start=False)
+    out = q.enqueue("wiki:doc.md", path=str(doc), chunks_est=5)
+    assert q.run_worker(max_jobs=1) == {"processed": 1}
+    row = backend.job_row(out["job_id"])
+    assert row[0] == "queued" and row[1] == 2 and row[2] == 5
+    assert [c for c, _ in backend.chunks_of("wiki:doc.md")] == [0, 1]
+
+    # Same chunk count, changed content: the old boundary is meaningless.
+    doc.write_text(_text(5, "BETA"), encoding="utf-8")
+    assert q.run_worker() == {"processed": 1}
+    assert backend.job_row(out["job_id"])[0] == "done"
+    rows = backend.chunks_of("wiki:doc.md")
+    assert [c for c, _ in rows] == [0, 1, 2, 3, 4]
+    assert all("BETA" in content for _c, content in rows)
+    assert backend.batches == [
+        ("wiki:doc.md", 0, 2),
+        ("wiki:doc.md", 0, 2),
+        ("wiki:doc.md", 2, 2),
+        ("wiki:doc.md", 4, 1),
+    ]
+    assert embed.calls[2] == ["BETA 000", "BETA 001"]
+
+
+def test_checkpoint_without_a_manifest_fingerprint_is_ignored():
+    embed = _EmbedLog()
+    backend = FakeIngestBackend(batch=2, embedder=embed)
+    q = _queue(backend, auto_start=False)
+    out = q.enqueue("wiki:r.md", text=_text(5), chunks_est=5)
+    backend.queue_store().execute(
+        "INSERT OR REPLACE INTO idx_meta(key, value) VALUES(?, ?)",
+        ("src_progress:wiki:r.md", '{"done": 4, "total": 5, "job": %d}' % out["job_id"]),
+    )
+    backend.queue_store().commit()
+    q.run_worker()
+    assert backend.batches[0] == ("wiki:r.md", 0, 2)
+    assert [c for c, _ in backend.chunks_of("wiki:r.md")] == [0, 1, 2, 3, 4]
+    assert backend.job_row(out["job_id"])[0] == "done"
+
+
+def test_rejected_checkpoint_discards_partial_rows_before_restart(tmp_path):
+    doc = tmp_path / "doc.md"
+    doc.write_text(_text(5, "ALFA"), encoding="utf-8")
+    embed = _EmbedLog(fail_calls={2, 3})
+    backend = FakeIngestBackend(batch=2, embedder=embed)
+    q = _queue(backend, auto_start=False)
+    out = q.enqueue("wiki:doc.md", path=str(doc), chunks_est=5)
+    assert q.run_worker(max_jobs=1) == {"processed": 1}
+    assert [c for c, _ in backend.chunks_of("wiki:doc.md")] == [0, 1]
+
+    doc.write_text(_text(5, "BETA"), encoding="utf-8")
+    assert q.run_worker(max_jobs=1) == {"processed": 1}  # restart fails at batch 0
+    assert backend.chunks_of("wiki:doc.md") == []
+    assert backend.meta("src_progress:wiki:doc.md") is None
+    assert backend.job_row(out["job_id"])[0] == "queued"
 
 
 def test_three_failed_attempts_then_terminal_failed():
@@ -1051,6 +1200,37 @@ def test_c5_failed_attempt_resumes_at_the_committed_batch_boundary(vec_async):
     joined = " ".join(embed.calls[2])
     assert "SATZ 0032" in joined and "SATZ 0000" not in joined
     assert _vec_job_row(backend, out["job_id"])[0] == "done"
+
+
+def test_c5_changed_manifest_with_same_total_restarts_and_leaves_no_duplicates(
+    vec_async, tmp_path
+):
+    doc = tmp_path / "quelle.md"
+    doc.write_text(_chunked_text(65, "ALFA"), encoding="utf-8")
+    embed = _EmbedLog(fail_calls={2})
+    backend = vec_async(cfg={"vec_ingest_async": "true"}, batch=32, embed=embed)
+    backend._queue.claim_fn = lambda: None  # park the background worker
+    ref = "wiki:changed.md"
+    out = backend.add_source(ref, path=str(doc))
+    assert out["status"] == "queued"
+    backend._queue.process_job(backend._queue.claim_next())
+    row = _vec_job_row(backend, out["job_id"])
+    assert row[0] == "queued" and row[1] == 32 and row[2] == 65
+    assert len(_vec_chunks(backend, ref)) == 32
+
+    doc.write_text(_chunked_text(65, "BETA"), encoding="utf-8")  # same total
+    with backend._lock:
+        backend._store.execute(
+            "UPDATE ingest_jobs SET text = NULL WHERE id = ?", (out["job_id"],)
+        )
+        backend._store.commit()
+    backend._queue.process_job(backend._queue.claim_next())
+    row = _vec_job_row(backend, out["job_id"])
+    assert row[0] == "done" and row[1] == 65 and row[2] == 65
+    rows = _vec_chunks(backend, ref)
+    assert [i for i, _ in rows] == list(range(65))
+    assert all("BETA" in content for _i, content in rows)
+    assert len(embed.calls) == 5  # [0..31], fail [32..63]; restart [0..31], [32..63], [64]
 
 
 def test_c5_three_attempts_then_terminal_failed(vec_async):
