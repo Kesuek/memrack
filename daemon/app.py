@@ -13,13 +13,19 @@ Endpoints (v1):
     GET  /v1/status     rack status + telemetry snapshot + jobs summary
     POST /v1/ingest     enqueue one ingest source -> queued job (202)
     GET  /v1/jobs/<id>  ingest job state from the queue
+    GET  /v1/tools      the tool registry as JSON (name, description, schema)
+    POST /mcp           MCP over JSON-RPC (initialize, tools/list, tools/call)
+    GET  /              read-only dashboard page (static shell, no data)
+    GET  /api/overview  dashboard JSON: status + telemetry.snapshot() + queue
     GET  /openapi.json  OpenAPI 3 document for the routes above
 
 Auth: the server binds loopback only (`auth.require_loopback_host`) and refuses
-a non-loopback peer (`auth.is_loopback_peer`). Every `/v1/*` operation needs
-`Authorization: Bearer <token>`; `/health` and `/openapi.json` are free. The
-token comes from `auth.ensure_token` (0600 under the store dir) and is never
-logged.
+a non-loopback peer (`auth.is_loopback_peer`). Every `/v1/*` operation, `/mcp`
+and `/api/overview` need `Authorization: Bearer <token>`; `/health`, `/`
+and `/openapi.json` are free (they carry no data and no secret). The token
+comes from `auth.ensure_token` (0600 under the store dir) and is never logged.
+`MCP` and the dashboard read the same service layer as REST; the dashboard is
+read-only (`daemon/dashboard/`) and never shows a token or secret.
 
 ScopeKey: every operation resolves a scope from (in order) the request body's
 `scope` object, the `X-Memrack-{Profile,Client,Session,Agent}` headers and the
@@ -55,7 +61,7 @@ from memrack_core.client import LocalMemoryClient
 from memrack_core.kernel.contracts import ContractError, ScopeKey, SearchRequest
 from memrack_core.kernel.log import get_logger
 
-from . import auth, store_migrate
+from . import auth, dashboard, mcp, store_migrate, tools_api
 from .jobs import JobService, build_job_service
 
 __all__ = [
@@ -140,16 +146,28 @@ class Request:
 
 @dataclass
 class Response:
-    """One JSON response (body None -> JSON null)."""
+    """One HTTP response: a JSON body, or raw bytes with its own content type.
+
+    `body` is the JSON payload (`None` -> JSON null); `raw_body` overrides it
+    for non-JSON bodies (the dashboard HTML page, an empty `202`). An empty
+    `content_type` sends no Content-Type header at all.
+    """
 
     status: int
     body: Any
     headers: dict[str, str] = field(default_factory=dict)
+    content_type: str = "application/json; charset=utf-8"
+    raw_body: bytes | None = None
 
     def json_bytes(self) -> bytes:
         return json.dumps(
             self.body, ensure_ascii=False, allow_nan=False
         ).encode("utf-8")
+
+    def body_bytes(self) -> bytes:
+        if self.raw_body is not None:
+            return self.raw_body
+        return self.json_bytes()
 
 
 class ApiError(Exception):
@@ -184,18 +202,28 @@ def error_response(
 
 @dataclass(frozen=True)
 class AppContext:
-    """What handlers may touch: the client, the jobs, the daemon's own scope."""
+    """What handlers may touch: the client, the jobs, the daemon's own scope.
+
+    `token` is the daemon bearer token — carried so the dashboard can scrub it
+    from any status string; it is never embedded in a response body.
+    """
 
     home: Path
     default_scope: ScopeKey
     client: Any
     jobs: JobService
     version: str = DAEMON_VERSION
+    token: str = ""
 
 
 @dataclass(frozen=True)
 class Route:
-    """One REST operation (route table + OpenAPI source)."""
+    """One REST operation (route table + OpenAPI source).
+
+    `raw_body`: the handler receives the undecoded bytes (`request.body`) and
+    owns the parsing — `/mcp` reads one JSON-RPC message and answers a JSON-RPC
+    error envelope for malformed input instead of the REST error shape.
+    """
 
     method: str
     pattern: str
@@ -206,6 +234,7 @@ class Route:
     handler: Callable[..., Response]
     request_schema: Mapping[str, Any] | None
     responses: Mapping[str, Any]
+    raw_body: bool = False
 
 
 # ── scope resolution ─────────────────────────────────────────────────────────
@@ -542,6 +571,18 @@ _INGEST_SCHEMA: dict[str, Any] = {
     },
 }
 
+_MCP_REQUEST_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["jsonrpc", "method"],
+    "additionalProperties": True,
+    "properties": {
+        "jsonrpc": {"type": "string", "enum": ["2.0"]},
+        "id": {"type": ["string", "integer", "null"]},
+        "method": {"type": "string"},
+        "params": {"type": "object"},
+    },
+}
+
 _RESP_200 = {"description": "ok"}
 _RESP_400 = {"description": "invalid request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
 _RESP_401 = {"description": "missing or invalid bearer token", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
@@ -665,6 +706,51 @@ ROUTES: tuple[Route, ...] = (
             "401": _RESP_401,
             "404": {"description": "unknown job"},
         },
+    ),
+    Route(
+        "GET",
+        "/v1/tools",
+        "tools",
+        "tools",
+        "The tool registry as JSON (name, description, schema)",
+        True,
+        tools_api.handle_tools,
+        None,
+        {"200": _RESP_200, "401": _RESP_401},
+    ),
+    Route(
+        "POST",
+        "/mcp",
+        "mcp",
+        "mcp",
+        "MCP over JSON-RPC (initialize, tools/list, tools/call)",
+        True,
+        mcp.handle_mcp_request,
+        _MCP_REQUEST_SCHEMA,
+        {"200": _RESP_200, "400": _RESP_400, "401": _RESP_401},
+        raw_body=True,
+    ),
+    Route(
+        "GET",
+        "/",
+        "dashboard",
+        "dashboard",
+        "Read-only dashboard page (static shell, no data, no token)",
+        False,
+        dashboard.handle_index,
+        None,
+        {"200": {"description": "self-contained HTML page"}},
+    ),
+    Route(
+        "GET",
+        "/api/overview",
+        "overview",
+        "overview",
+        "Dashboard overview: status, telemetry snapshot and queue summary",
+        True,
+        dashboard.handle_overview,
+        None,
+        {"200": _RESP_200, "401": _RESP_401},
     ),
     Route(
         "GET",
@@ -828,6 +914,7 @@ class DaemonApp:
             client=self._client,
             jobs=self._jobs,
             version=DAEMON_VERSION,
+            token=self._token,
         )
 
     # ── lifecycle ──
@@ -939,8 +1026,10 @@ class DaemonApp:
                     "payload_too_large",
                 )
             body = None
-            if method != "GET":
+            if method != "GET" and not route.raw_body:
                 body = self._parse_body(request)
+            elif route.raw_body:
+                body = request.body
             return route.handler(self.context(), request, body, params)
         except ApiError as exc:
             return error_response(
@@ -1056,10 +1145,11 @@ class _DaemonRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send(response)
 
     def _send(self, response: Response) -> None:
-        payload = response.json_bytes()
+        payload = response.body_bytes()
         try:
             self.send_response(response.status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if response.content_type:
+                self.send_header("Content-Type", response.content_type)
             self.send_header("Content-Length", str(len(payload)))
             for key, value in (response.headers or {}).items():
                 self.send_header(key, value)

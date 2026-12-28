@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memrack daemon dashboard</title>
+<style>
+  :root {
+    color-scheme: dark light;
+    --bg: #11151c;
+    --panel: #1a2029;
+    --line: #2b3442;
+    --text: #e6edf5;
+    --muted: #93a1b3;
+    --accent: #6fb3ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 1.25rem;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  header { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem 1rem; margin-bottom: 1rem; }
+  h1 { font-size: 1.15rem; margin: 0; }
+  .note { color: var(--muted); margin: 0; flex-basis: 100%; }
+  label { color: var(--muted); display: flex; gap: 0.4rem; align-items: center; }
+  input, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.3rem 0.55rem;
+  }
+  button { cursor: pointer; border-color: var(--accent); }
+  #error { color: #ff8f8f; margin: 0; flex-basis: 100%; min-height: 1.2em; }
+  main { display: grid; gap: 0.9rem; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 0.8rem 0.9rem;
+  }
+  h2 { font-size: 0.95rem; margin: 0 0 0.6rem; color: var(--accent); }
+  h3 { font-size: 0.9rem; margin: 0.6rem 0 0.25rem; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.75rem; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .card { border-top: 1px solid var(--line); padding-top: 0.4rem; margin-top: 0.4rem; }
+  .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+  .chip {
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0.15rem 0.55rem;
+    font-size: 0.8rem;
+    display: inline-flex;
+    gap: 0.35rem;
+  }
+  .chip strong { color: var(--muted); font-weight: normal; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>memrack daemon</h1>
+  <p class="note">Read-only overview. Loads <code>/api/overview</code> with the daemon bearer token; paste the token from the daemon's token file.</p>
+  <label for="token">token
+    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="daemon token">
+  </label>
+  <button id="load" type="button">Load overview</button>
+  <p id="error" role="alert"></p>
+</header>
+<main>
+  <section id="station-status" data-station="status">
+    <h2>Status</h2>
+    <dl id="status-grid"></dl>
+  </section>
+  <section id="station-backends" data-station="backends">
+    <h2>Backends &amp; cards</h2>
+    <div id="backends-list" class="empty">no overview loaded</div>
+  </section>
+  <section id="station-queue" data-station="queue">
+    <h2>Queue</h2>
+    <dl id="queue-grid"></dl>
+  </section>
+  <section id="station-telemetry" data-station="telemetry">
+    <h2>Telemetry</h2>
+    <div id="telemetry-chips" class="chips"><span class="empty">no snapshot loaded</span></div>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  function byId(id) { return document.getElementById(id); }
+
+  function text(value) {
+    if (value === null || value === undefined || value === "") { return "—"; }
+    if (typeof value === "object") { return JSON.stringify(value); }
+    return String(value);
+  }
+
+  function row(dl, label, value) {
+    var dt = document.createElement("dt");
+    dt.textContent = label;
+    var dd = document.createElement("dd");
+    dd.textContent = text(value);
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+
+  function chip(name, value) {
+    var span = document.createElement("span");
+    span.className = "chip";
+    var key = document.createElement("strong");
+    key.textContent = name;
+    var val = document.createElement("span");
+    val.textContent = text(value);
+    span.appendChild(key);
+    span.appendChild(val);
+    return span;
+  }
+
+  function renderStatus(data) {
+    var grid = byId("status-grid");
+    grid.textContent = "";
+    var status = data.status || {};
+    row(grid, "ok", data.ok);
+    row(grid, "mode", data.mode);
+    row(grid, "version", data.version);
+    row(grid, "client mode", status.mode);
+    row(grid, "url", status.url);
+    row(grid, "client ok", status.ok);
+    row(grid, "error", status.error);
+    row(grid, "error kind", status.error_kind);
+    row(grid, "load errors", (status.load_errors || []).length);
+  }
+
+  function renderBackends(data) {
+    var host = byId("backends-list");
+    host.textContent = "";
+    host.className = "";
+    var status = data.status || {};
+    var rack = status.rack || {};
+    var backends = rack.backends || [];
+    var cards = rack.cards || {};
+    if (!backends.length) {
+      var empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "no backends in the rack";
+      host.appendChild(empty);
+      return;
+    }
+    backends.forEach(function (name) {
+      var card = cards[name] || {};
+      var block = document.createElement("div");
+      block.className = "card";
+      var title = document.createElement("h3");
+      title.textContent = name;
+      block.appendChild(title);
+      var dl = document.createElement("dl");
+      row(dl, "best for", card.best_for);
+      row(dl, "limits", card.limits);
+      row(dl, "modes", (card.modes || card.search_modes || []).join(", "));
+      row(dl, "capabilities", ["search", "write", "get", "pages", "ingest"].filter(function (cap) {
+        return card[cap];
+      }).join(", "));
+      block.appendChild(dl);
+      host.appendChild(block);
+    });
+  }
+
+  function renderQueue(data) {
+    var grid = byId("queue-grid");
+    grid.textContent = "";
+    var queue = data.queue || {};
+    row(grid, "available", queue.available);
+    row(grid, "running", queue.running);
+    row(grid, "backend", queue.backend);
+    var counts = queue.counts || {};
+    var names = Object.keys(counts).sort();
+    if (!names.length) {
+      row(grid, "counts", "idle");
+    } else {
+      names.forEach(function (state) { row(grid, "count " + state, counts[state]); });
+    }
+  }
+
+  function renderTelemetry(data) {
+    var host = byId("telemetry-chips");
+    host.textContent = "";
+    var snapshot = data.telemetry || {};
+    var groups = [
+      ["counter", snapshot.counters || {}],
+      ["gauge", snapshot.gauges || {}],
+      ["timer", snapshot.timers || {}]
+    ];
+    var shown = 0;
+    groups.forEach(function (group) {
+      var kind = group[0];
+      var entries = group[1];
+      Object.keys(entries).sort().forEach(function (name) {
+        host.appendChild(chip(kind + " " + name, entries[name]));
+        shown += 1;
+      });
+    });
+    if (!shown) {
+      var empty = document.createElement("span");
+      empty.className = "empty";
+      empty.textContent = "no metrics recorded yet (schema " + text(snapshot.schema) + ")";
+      host.appendChild(empty);
+    }
+  }
+
+  function render(data) {
+    renderStatus(data);
+    renderBackends(data);
+    renderQueue(data);
+    renderTelemetry(data);
+  }
+
+  async function loadOverview() {
+    var error = byId("error");
+    error.textContent = "";
+    var token = byId("token").value.trim();
+    var headers = { "Accept": "application/json" };
+    if (token) { headers["Authorization"] = "Bearer " + token; }
+    var response;
+    try {
+      response = await fetch("/api/overview", { method: "GET", headers: headers, cache: "no-store" });
+    } catch (exc) {
+      error.textContent = "request failed: " + exc;
+      return;
+    }
+    var data = null;
+    try {
+      data = await response.json();
+    } catch (exc) {
+      data = null;
+    }
+    if (!response.ok || !data) {
+      error.textContent = (data && data.error) ? data.error : ("request answered " + response.status);
+      return;
+    }
+    render(data);
+  }
+
+  byId("load").addEventListener("click", loadOverview);
+  byId("token").addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { loadOverview(); }
+  });
+})();
+</script>
+</body>
+</html>

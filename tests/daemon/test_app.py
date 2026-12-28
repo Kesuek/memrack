@@ -720,6 +720,10 @@ _EXPECTED_ROUTES = {
     ("/v1/status", "get"),
     ("/v1/ingest", "post"),
     ("/v1/jobs/{id}", "get"),
+    ("/v1/tools", "get"),
+    ("/mcp", "post"),
+    ("/", "get"),
+    ("/api/overview", "get"),
     ("/openapi.json", "get"),
 }
 
@@ -753,14 +757,15 @@ def test_openapi_is_deterministic(tmp_path):
         assert payload_a == payload_b == openapi_spec()
 
 
-def test_openapi_marks_bearer_security_on_v1_only():
+def test_openapi_marks_bearer_security_where_auth_is_required():
     spec = openapi_spec()
+    free_paths = {"/health", "/openapi.json", "/"}
     for path, operations in spec["paths"].items():
         for method, operation in operations.items():
-            if path.startswith("/v1/"):
-                assert operation["security"] == [{"bearerAuth": []}], (path, method)
-            else:
+            if path in free_paths:
                 assert "security" not in operation, (path, method)
+            else:
+                assert operation["security"] == [{"bearerAuth": []}], (path, method)
     scheme = spec["components"]["securitySchemes"]["bearerAuth"]
     assert scheme == {"type": "http", "scheme": "bearer"}
 
