@@ -1,14 +1,14 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>memrack · rewrite flows — WM above LTM, Adapter &amp; Daemon</title>
+<title>memrack · rewrite — both memories, memory adapters left, context adapters right</title>
 <style>
   :root {
     --bg:#0d1117; --panel:#161b22; --panel2:#1c2430; --line:#2a3441;
     --text:#e6edf3; --dim:#98a6b8; --acc:#4da3ff; --acc2:#7ee0b8; --wm:#c792ea;
-    --ok:#2f9e5f; --warn:#d29922; --err:#f85149;
+    --warn:#d29922; --err:#f85149;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
@@ -16,505 +16,975 @@
   html,body { margin:0; height:100%; }
   body { background:radial-gradient(1200px 600px at 15% -10%, #162131 0%, var(--bg) 55%) fixed;
          color:var(--text); font:14px/1.45 var(--sans); display:flex; flex-direction:column; }
-  header { padding:12px 18px 10px; border-bottom:1px solid var(--line);
+  header { padding:14px 18px 10px; border-bottom:1px solid var(--line);
            background:linear-gradient(180deg, rgba(22,27,34,.95), rgba(13,17,23,.9)); }
   .title-row { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
   h1 { font-size:17px; margin:0; letter-spacing:.2px; }
-  h1 span { color:var(--acc); font-family:var(--mono); font-size:12px; }
+  h1 span { color:var(--acc); font-family:var(--mono); font-size:13px; }
   .subtitle { color:var(--dim); font-size:12px; }
-  .legend { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:6px; font-size:11px; color:var(--dim); }
+  .legend { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:5px; font-size:11px; color:var(--dim); }
   .legend .sw { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
-  .legend .sw.done { background:var(--ok); }
+  .legend .sw.proto { background:var(--acc); }
+  .legend .sw.planned { background:#3f5670; }
   .legend .sw.wm { background:var(--wm); }
-  .legend .sw.ad { background:var(--acc); }
-  .controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:9px; }
-  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:var(--panel); flex-wrap:wrap; }
-  .seg button { appearance:none; border:0; background:transparent; color:var(--dim); padding:6px 9px; font:11.5px var(--mono); cursor:pointer; border-right:1px solid var(--line); }
+  .controls { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:10px; }
+  .control { display:flex; align-items:center; gap:8px; min-width:0; }
+  .control > label { font-size:11px; text-transform:uppercase; letter-spacing:.8px; color:var(--dim); white-space:nowrap; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:var(--panel); flex-wrap:wrap; max-height:108px; overflow-y:auto; }
+  .seg button { appearance:none; border:0; background:transparent; color:var(--dim); padding:7px 10px;
+                font:12px var(--mono); cursor:pointer; border-right:1px solid var(--line); }
   .seg button:last-child { border-right:0; }
   .seg button.on { background:rgba(77,163,255,.16); color:var(--text); }
   .actions { display:flex; align-items:center; gap:8px; margin-left:auto; }
-  button.primary, button.ghost { font:600 12.5px var(--sans); border-radius:8px; cursor:pointer; padding:6px 12px; }
+  button.primary, button.ghost { font:600 13px var(--sans); border-radius:8px; cursor:pointer; padding:8px 14px; }
   button.primary { background:var(--acc); color:#04121f; border:1px solid var(--acc); }
+  button.primary:hover { filter:brightness(1.08); }
   button.ghost { background:var(--panel); color:var(--text); border:1px solid var(--line); }
-  .speed { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--dim); }
-  input[type=range] { width:80px; accent-color:var(--acc); }
+  .speed { display:flex; align-items:center; gap:8px; font-size:11px; color:var(--dim); }
+  input[type=range] { width:90px; accent-color:var(--acc); }
 
   main { flex:1; display:flex; min-height:0; }
-  .stage { flex:1; min-width:0; overflow:auto; padding:12px 16px 20px; }
-  .scenario-line { font-size:12px; color:var(--dim); margin-bottom:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .stage { flex:1; min-width:0; overflow:auto; padding:16px 18px 22px; position:relative; }
+  .scenario-line { font-size:12px; color:var(--dim); margin-bottom:10px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .scenario-line code { font-family:var(--mono); color:var(--text); background:var(--panel); padding:2px 7px; border-radius:5px; border:1px solid var(--line); }
-  .step-text { font-size:12.5px; color:var(--text); min-height:34px; padding:7px 10px; margin-bottom:10px; border:1px solid var(--line); border-radius:8px; background:rgba(22,27,34,.6); }
 
-  .diagram-wrap { position:relative; min-width:1120px; }
-  .layout { display:grid; grid-template-columns: 1.15fr 1.5fr .95fr; gap:10px; align-items:start; }
-  .col { display:flex; flex-direction:column; gap:10px; }
-  .layer { border:1px solid var(--line); border-radius:10px; padding:8px 9px 9px; background:rgba(22,27,34,.55); }
-  .layer > .ltag { font:600 10px var(--mono); letter-spacing:.7px; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }
-  .ltag b { color:var(--acc); }
-  .mods { display:flex; flex-wrap:wrap; gap:6px; }
-  .mod { border:1px solid var(--line); border-radius:8px; padding:5px 7px 5px; background:var(--panel); min-width:96px; cursor:pointer; transition:background .15s, border-color .15s, box-shadow .15s; position:relative; }
-  .mod:hover { border-color:#4a5d73; }
-  .mod .n { font:600 11.5px var(--mono); display:flex; align-items:center; gap:5px; }
-  .mod .n::before { content:""; width:7px; height:7px; border-radius:2px; background:var(--ok); flex:none; }
-  .mod.wm .n::before { background:var(--wm); }
-  .mod.ad .n::before { background:var(--acc); }
-  .mod .f { font-size:10px; color:var(--dim); margin-top:1px; }
-  .mod.active { border-color:var(--acc); background:rgba(77,163,255,.16); box-shadow:0 0 0 1px rgba(77,163,255,.35), 0 0 18px rgba(77,163,255,.18); }
-  .mod.active .n::before { background:var(--acc); }
-  .mod.sel { outline:1px solid var(--acc2); outline-offset:1px; }
-  .mod.pulse { animation:pulse .45s ease; }
-  @keyframes pulse { 0%{transform:scale(1)} 40%{transform:scale(1.05)} 100%{transform:scale(1)} }
+  .diagram-wrap { position:relative; min-width:1060px; }
+  .layout { display:grid; grid-template-columns: 0.8fr 3.1fr 0.8fr; gap:12px; align-items:start; position:relative; z-index:2; }
+  .dev-inner { display:grid; grid-template-columns: 0.68fr 2.5fr 0.68fr; gap:8px; align-items:start; }
+  .side { display:flex; flex-direction:column; gap:8px; }
+  .side h3 { margin:0 0 2px; font:600 10px var(--mono); letter-spacing:.9px; text-transform:uppercase; padding:0 2px; }
+  .side.left h3 { color:#8fc6ff; }
+  .side.right h3 { color:#7ee0b8; }
+  .linkcol { display:flex; flex-direction:column; gap:8px; align-items:stretch; padding-top:16px; }
+  .linklabel { font:9px var(--mono); color:#5d6b7d; text-align:center; padding:2px 0; line-height:1.5; }
+
+  .dev-frame { position:relative; border:2px solid #55657c; border-radius:18px; padding:24px 12px 14px;
+               background:linear-gradient(180deg, rgba(85,101,124,.05), rgba(13,17,23,0)); }
+  .dev-frame > .frame-label { position:absolute; top:-9px; left:18px; padding:1px 10px; background:var(--bg);
+               border:1px solid #55657c; border-radius:7px; font:700 10px var(--mono); letter-spacing:1px;
+               text-transform:uppercase; color:#d7e2ef; }
+  .dev-frame > .frame-note { position:absolute; top:-8px; right:16px; padding:1px 8px; background:var(--bg);
+               font:9px var(--mono); color:#65738a; }
+  .memory-frame { position:relative; border:2px solid #3b4c63; border-radius:16px; padding:22px 12px 12px;
+                  background:linear-gradient(180deg, rgba(199,146,234,.035), rgba(77,163,255,.04)); min-width:0; }
+  .memory-frame > .frame-label { position:absolute; top:-9px; left:16px; padding:1px 9px; background:var(--bg);
+                  border:1px solid #3b4c63; border-radius:7px; font:700 10px var(--mono); letter-spacing:1px;
+                  text-transform:uppercase; color:#b8c9dd; }
+  .side h3, .linklabel, .side .node { /* stay inside the dev frame, outside the memory frame */ }
+  .memory-frame > .frame-note { position:absolute; top:-8px; right:14px; padding:1px 8px; background:var(--bg);
+                  font:9px var(--mono); color:#5d6b7d; }
+  .bands { display:flex; flex-direction:column; gap:10px; min-width:0; }
+  .band { border-radius:12px; padding:9px 10px 10px; border:1px solid var(--line); position:relative; }
+  .band.wm-band { background:rgba(199,146,234,.06); border-color:rgba(199,146,234,.35); }
+  .band.ltm-band { background:rgba(77,163,255,.05); border-color:rgba(77,163,255,.35); }
+  .band-head { display:flex; align-items:baseline; gap:10px; margin-bottom:8px; }
+  .band-head b { font:700 11px var(--mono); letter-spacing:.7px; }
+  .band.wm-band .band-head b { color:#ead7ff; }
+  .band.ltm-band .band-head b { color:#cfe6ff; }
+  .band-head span { font-size:10.5px; color:var(--dim); }
+  .band-grid { display:grid; grid-template-columns: 1fr 1.2fr 1fr 1fr; gap:8px; align-items:start; }
+  .band-grid.three { grid-template-columns: 1fr 1.25fr 1.15fr; }
+  .sub { display:flex; flex-direction:column; gap:8px; min-width:0; }
+  .sub h5 { margin:0 0 1px; font:600 9px var(--mono); letter-spacing:.8px; text-transform:uppercase; color:#5d6b7d; padding:0 2px; }
+
+  .node { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:6px 7px;
+          transition:border-color .2s, box-shadow .25s, transform .25s, background .25s; min-height:40px; cursor:pointer; }
+  .node .nm { font:600 12px var(--mono); display:flex; align-items:center; gap:5px; word-break:break-word; }
+  .node .ds { font-size:9.5px; color:var(--dim); line-height:1.3; margin-top:2px; }
+  .node .lay { position:absolute; top:5px; right:6px; font:9px var(--mono); color:#5d6b7d; }
+  .node.planned { border-style:dashed; border-color:#3f5670; opacity:.85; }
+  .node.planned .nm::after { content:"planned"; font:8px var(--mono); color:#9fb6cf; border:1px solid #3f5670; border-radius:3px; padding:0 3px; margin-left:2px; }
+  .node.proto .nm::after { content:"proto"; font:8px var(--mono); color:var(--acc); border:1px solid rgba(77,163,255,.4); border-radius:3px; padding:0 3px; margin-left:2px; }
+  .node.wm { border-color:rgba(199,146,234,.4); background:#1d1728; }
+  .node.wm .nm { color:#ead7ff; }
+  .node.kernel { background:#121821; }
+  .node.adapter { background:var(--panel2); }
+  .node.active { border-color:var(--acc) !important; background:#18273a;
+                 box-shadow:0 0 0 1px var(--acc), 0 0 22px rgba(77,163,255,.35); transform:translateY(-2px); }
+  .node.active.wm { border-color:var(--wm) !important; box-shadow:0 0 0 1px var(--wm), 0 0 22px rgba(199,146,234,.35); background:#241a33; }
+  .node.selected { outline:2px solid var(--acc); outline-offset:2px; }
+  .node.warned { border-color:var(--warn) !important; box-shadow:0 0 0 1px var(--warn), 0 0 22px rgba(226,179,65,.35); background:#33290f; }
+  .node.pulse { animation:pulse .45s ease; }
+  @keyframes pulse { 0%{transform:scale(1)} 40%{transform:scale(1.04)} 100%{transform:scale(1)} }
+
+  svg#edges { position:absolute; inset:0; width:100%; height:100%; z-index:1; pointer-events:none; overflow:visible; }
   #token { position:absolute; width:14px; height:14px; border-radius:50%; background:var(--acc);
-           box-shadow:0 0 14px var(--acc); z-index:6; pointer-events:none; display:none;
-           transition:left .45s cubic-bezier(.4,0,.2,1), top .45s cubic-bezier(.4,0,.2,1); }
-  svg#links { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:3; overflow:visible; }
-  svg#links line { stroke:var(--acc); stroke-width:1.6; stroke-dasharray:5 4; animation:dash 1s linear infinite; opacity:.9; }
-  svg#links circle { fill:var(--acc); }
-  @keyframes dash { to { stroke-dashoffset:-9; } }
+           box-shadow:0 0 14px rgba(77,163,255,.9); z-index:5; display:none; pointer-events:none; }
 
-  aside.info { width:310px; flex:none; border-left:1px solid var(--line); background:rgba(22,27,34,.75); padding:12px 14px; overflow:auto; }
-  aside.info h2 { font:600 13px var(--mono); margin:0 0 4px; color:var(--acc2); }
-  aside.info .path { font:11px var(--mono); color:var(--dim); word-break:break-all; margin-bottom:8px; }
-  aside.info p { font-size:12.5px; margin:6px 0; color:var(--text); }
-  aside.info .tags { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
-  aside.info .tag { font:10px var(--mono); padding:2px 6px; border:1px solid var(--line); border-radius:5px; color:var(--dim); }
-  aside.info .empty { color:var(--dim); font-size:12px; }
-  .stats { display:flex; gap:12px; flex-wrap:wrap; font:11px var(--mono); color:var(--dim); margin-top:7px; }
-  .stats b { color:var(--text); font-weight:600; }
+  aside { width:390px; min-width:320px; border-left:1px solid var(--line); display:flex; flex-direction:column; background:rgba(13,18,26,.55); }
+  .info-block { padding:12px 14px; border-bottom:1px solid var(--line); overflow:auto; max-height:46%; }
+  .log-block { flex:1; overflow:auto; padding:10px 14px 14px; font:11.5px/1.5 var(--mono); }
+  .info-head { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:5px; font-size:10.5px; letter-spacing:.8px; text-transform:uppercase; color:var(--dim); }
+  .info-name { font-family:var(--mono); font-size:13px; color:var(--acc); margin:0 0 3px; }
+  .info-meta { font-size:11px; color:var(--dim); margin-bottom:6px; font-family:var(--mono); }
+  .info-text { font-size:12.5px; line-height:1.45; }
+  .info-text code { font-family:var(--mono); font-size:11.5px; color:#b7c4d4; }
+  .info-empty { color:var(--dim); font-size:12px; }
+  .log-line { margin-bottom:3px; color:var(--dim); }
+  .log-line b { color:var(--text); font-weight:600; }
+  .log-line.warn { color:var(--warn); }
+  .step-head { font-size:11px; color:var(--dim); margin-bottom:2px; }
+  .step-head b { color:var(--acc); font-family:var(--mono); }
+
+  /* rewrite state: everything built — re-label the proto badge */
+  .node.proto .nm::after { content:"built"; color:var(--acc2); border-color:rgba(126,224,184,.45); }
+  .node .nm { flex-wrap:wrap; row-gap:2px; }
+  .node .nm::after { white-space:nowrap; }
 </style>
 </head>
 <body>
 <header>
   <div class="title-row">
-    <h1>memrack <span>// rewrite flows · WM above LTM · Adapter &amp; Daemon · Client-Modus</span></h1>
-    <span class="subtitle">Alle Module gebaut (L0–L8 + WM · Flows · Client · Tools · Adapter · Daemon) — Stand 2026-12-28</span>
+    <h1>memrack <span>// rewrite · Working Memory above Long-Term Memory · memory adapters left · context adapters right</span></h1>
+    <span class="subtitle">all rewrite modules built on <code>feature/core-prototype</code> · two stacked memory bands: Working Memory (optional, derived, turn-coupled) above Long-Term Memory (owns truth, works without a conversation) · left = memory adapter side (MemoryProvider) · right = context adapter side (ContextEngine) · 43 modules · ~17.9k lines · tests/core 1122 passed · full suite 1818 passed</span>
   </div>
   <div class="legend">
-    <span><span class="sw done"></span>Modul fertig</span>
-    <span><span class="sw wm"></span>Arbeitsgedächtnis (WM)</span>
-    <span><span class="sw ad"></span>Adapter / Daemon / Client</span>
-    <span>Klick auf ein Modul → Details rechts</span>
-  </div>
-  <div class="stats">
-    <span><b>43</b> Module · <b>17.9k</b> Zeilen</span>
-    <span>tests/core <b>1122 passed</b></span>
-    <span>Vollsuite <b>1818 passed</b> + Alt-Baseline</span>
-    <span><a href="module-schema.html" style="color:var(--acc)">Modul-Schema</a></span>
+    <span><i class="sw proto"></i>built on <code>feature/core-prototype</code></span>
+    <span><i class="sw planned"></i>external / later (not part of the rewrite)</span>
+    <span><i class="sw wm"></i>working memory band</span>
   </div>
   <div class="controls">
-    <div class="seg" id="scenSeg"></div>
+    <div class="control"><label>Scenario</label>
+      <div class="seg" id="segScenario"><button data-s="0" class="on">Explicit Search</button><button data-s="1">Embedded vs Daemon</button><button data-s="2">Automatic Recall</button><button data-s="3">Context Selection</button><button data-s="4">Memory Maintenance</button><button data-s="5">MCP Tools</button><button data-s="6">Tool Mirror</button><button data-s="7">Ingest</button></div>
+    </div>
     <div class="actions">
-      <button class="primary" id="playBtn">▶ Start</button>
-      <button class="ghost" id="stepBtn">Schritt ›</button>
+      <label class="speed">Speed <input id="speed" type="range" min="0.5" max="3" step="0.1" value="1.4"></label>
       <button class="ghost" id="resetBtn">⟲ Reset</button>
-      <span class="speed">Tempo <input type="range" id="speed" min="0.5" max="3" step="0.25" value="1.4"></span>
+      <button class="primary" id="runBtn">▶ Start</button>
     </div>
   </div>
 </header>
 
 <main>
-  <div class="stage">
+  <section class="stage">
     <div class="scenario-line"><span id="scenarioLine"></span><code id="stepCount">Step 0 / 0</code></div>
-    <div class="step-text" id="stepText">Szenario wählen und ▶ Start drücken — oder ein Modul anklicken.</div>
-    <div class="diagram-wrap">
-      <svg id="links"></svg>
+    <div class="diagram-wrap" id="wrap">
+      <svg id="edges"></svg>
       <div id="token"></div>
-      <div class="layout" id="layout">
+      <div class="layout">
+        <!-- LEFT: memory adapters — outside the frames -->
+        <div class="side left">
+          <h3>Memory Adapters</h3>
+          <div class="node proto adapter" id="hermesProv"><span class="lay">L5</span><div class="nm">hermes · MemoryProvider</div><div class="ds">memrack_hermes/provider.py · hooks → client, tools, flows</div></div>
+          <div class="node proto adapter" id="catalogLoader"><span class="lay">L5</span><div class="nm">catalog_loader</div><div class="ds">registers the provider loader seam for the catalog proxy</div></div>
+          <div class="node planned adapter" id="mcpClient"><span class="lay">L5</span><div class="nm">MCP client · Codex/Claude</div><div class="ds">tools/list → tools/call over MCP, no plugin needed</div></div>
+          <div class="node planned adapter" id="openclawMem"><span class="lay">L5</span><div class="nm">openclaw · memory capability</div><div class="ds">later reference client (spike)</div></div>
+        </div>
 
-        <div class="col">
-          <div class="layer">
-            <div class="ltag"><b>Hermes-Adapter</b> · nur hier Hermes-Imports</div>
-            <div class="mods">
-              <div class="mod ad" data-id="provider"><div class="n">provider.py</div><div class="f">1020 Z.</div></div>
-              <div class="mod ad" data-id="ctx_engine"><div class="n">context_engine.py</div><div class="f">539 Z.</div></div>
-              <div class="mod ad" data-id="catalog_loader"><div class="n">catalog_loader.py</div><div class="f">81 Z.</div></div>
+        <!-- CENTER: the memrack frame (runtime/tools/daemon) with the memory frame inside -->
+        <div class="dev-frame">
+          <span class="frame-label">memrack · rewrite</span>
+          <span class="frame-note">runtime, tools, daemon, dashboard — the inner frame is memory; adapters sit outside</span>
+          <div class="dev-inner">
+            <div class="side devleft">
+              <h3>Runtime · Interfaces</h3>
+              <div class="node proto" id="client"><span class="lay">L3</span><div class="nm">MemoryClient</div><div class="ds">Local (embedded) / Daemon (HTTP) · resolve() · degraded</div></div>
+              <div class="node proto" id="tools"><span class="lay">L4</span><div class="nm">tools · registry</div><div class="ds">8 built-ins + mirrored provider tools: Hermes schemas · MCP · REST</div></div>
+              <div class="node proto kernel" id="namechain"><span class="lay">L4</span><div class="nm">mirror · namechain</div><div class="ds">64-cap names memrack__&lt;provider&gt;__&lt;tool&gt;, fail-closed on collisions</div></div>
+              <div class="node proto kernel" id="mirror"><span class="lay">L4</span><div class="nm">tools · mirror</div><div class="ds">effective↔original map, dispatch back to the provider</div></div>
+              <div class="node proto" id="daemonApi"><span class="lay">L4</span><div class="nm">daemon · REST /v1 + jobs</div><div class="ds">app · auth (0600 token) · jobs · store_migrate · OpenAPI</div></div>
+              <div class="node proto" id="daemonMcp"><span class="lay">L4</span><div class="nm">daemon · MCP + /v1/tools</div><div class="ds">same registry, same name chain</div></div>
             </div>
-          </div>
-          <div class="layer">
-            <div class="ltag"><b>Tools</b> · eine Registry, eine Namenskette</div>
-            <div class="mods">
-              <div class="mod" data-id="tools_reg"><div class="n">registry.py</div><div class="f">854 Z.</div></div>
-              <div class="mod" data-id="tools_nc"><div class="n">namechain.py</div><div class="f">151 Z.</div></div>
-              <div class="mod" data-id="tools_mir"><div class="n">mirror.py</div><div class="f">238 Z.</div></div>
+
+            <div class="memory-frame">
+              <span class="frame-label">memory · WM + LTM</span>
+              <span class="frame-note">only memory lives here</span>
+              <div class="bands">
+                <!-- WORKING MEMORY (top band) -->
+                <div class="band wm-band">
+                  <div class="band-head"><b>WORKING MEMORY</b><span>derived &amp; turn-coupled · optional (switchable off) · never owns truth · reads LTM through its search API only</span></div>
+                  <div class="band-grid">
+                    <div class="sub">
+                      <h5>WM Flows</h5>
+                      <div class="node proto" id="flowRecall"><span class="lay">L2</span><div class="nm">automatic_recall</div><div class="ds">query prep → tiered search → publish</div></div>
+                      <div class="node proto" id="flowSelect"><span class="lay">L2</span><div class="nm">context_selection</div><div class="ds">snapshot → dedupe → priority → budget → tail</div></div>
+                      <div class="node proto" id="flowMaint"><span class="lay">L2</span><div class="nm">maintenance</div><div class="ds">decay → refresh → ingest → telemetry</div></div>
+                    </div>
+                    <div class="sub">
+                      <h5>Working Memory (L1)</h5>
+                      <div class="node proto wm" id="pinboard"><span class="lay">WM</span><div class="nm">pinboard</div><div class="ds">store-free: 10 pts, −1/turn, scope-aware, eviction</div></div>
+                      <div class="node proto wm" id="wmRecall"><span class="lay">WM</span><div class="nm">wm · recall</div><div class="ds">injected search_fn, generation guard</div></div>
+                      <div class="node proto wm" id="wmSelect"><span class="lay">WM</span><div class="nm">wm · selection</div><div class="ds">hysteresis (enter 4 / keep 1), token budget</div></div>
+                    </div>
+                    <div class="sub">
+                      <h5>Ops (agent-neutral)</h5>
+                      <div class="node proto wm" id="wmOps"><span class="lay">WM</span><div class="nm">wm · ops</div><div class="ds">observe / recall / publish / snapshot / advance_turn / reset</div></div>
+                    </div>
+                    <div class="sub">
+                      <h5>Kernel (shared)</h5>
+                      <div class="node proto kernel" id="contracts"><span class="lay">L0</span><div class="nm">contracts</div><div class="ds">ScopeKey · SearchRequest · Hit · Card · SearchAnswer · Pin/Hint/SelectionPolicy/SelectionResult</div></div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- LONG-TERM MEMORY (bottom band) -->
+                <div class="band ltm-band">
+                  <div class="band-head"><b>LONG-TERM MEMORY</b><span>owns truth · works without any conversation · no dependency on Working Memory</span></div>
+                  <div class="band-grid">
+                    <div class="sub">
+                      <h5>LTM Flows</h5>
+                      <div class="node proto" id="flowSearch"><span class="lay">L2</span><div class="nm">explicit_search</div><div class="ds">capability routing → parallel → RRF → touch</div></div>
+                      <div class="node proto" id="writeFlow"><span class="lay">L1</span><div class="nm">write flow</div><div class="ds">target choice, dedupe, WriteCommitted event</div></div>
+                      <div class="node proto" id="ingest"><span class="lay">L1</span><div class="nm">ingest</div><div class="ds">ingest_jobs queue + worker, checkpoints, resume</div></div>
+                    </div>
+                    <div class="sub">
+                      <h5>Long-Term Memory (L1)</h5>
+                      <div class="node proto" id="cap"><span class="lay">L1</span><div class="nm">rack · capabilities</div><div class="ds">modes from cards (no hardcoded list)</div></div>
+                      <div class="node proto" id="searchFlow"><span class="lay">L1</span><div class="nm">search_flow</div><div class="ds">routing → fan-out → RRF → touch → cache_scope</div></div>
+                      <div class="node proto" id="executor"><span class="lay">L1</span><div class="nm">executor</div><div class="ds">daemon-thread fan-out, time budget, partial results</div></div>
+                      <div class="node proto" id="backends"><span class="lay">L1</span><div class="nm">backends</div><div class="ds">base-db · wiki · vec · state-epi · _catalog_proxy</div></div>
+                      <div class="node proto" id="rrf"><span class="lay">L1</span><div class="nm">rrf</div><div class="ds">RRF 60, collapse per target, deterministic</div></div>
+                      <div class="node proto" id="docking"><span class="lay">L1</span><div class="nm">registry · docking · conformance</div><div class="ds">discovery, park/uninstall grace, card-vs-code check</div></div>
+                    </div>
+                    <div class="sub">
+                      <h5>Kernel · Caches</h5>
+                      <div class="node proto kernel" id="cacheScope"><span class="lay">L1</span><div class="nm">cache_scope</div><div class="ds">query+modes+backends+limit+rack_wide (T-056)</div></div>
+                      <div class="node proto kernel" id="kernelLtm"><span class="lay">L0</span><div class="nm">config · paths · log · events</div><div class="ds">one config truth per mode; scope dirs 0700/0600</div></div>
+                    </div>
+                    <div class="sub">
+                      <h5>Boundary ↑</h5>
+                      <div class="node proto" id="wmLink"><span class="lay">↔</span><div class="nm">fresh hits → WM</div><div class="ds">one-way hand-off; LTM never calls back</div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="side devright">
+              <h3>Observability</h3>
+              <div class="node proto kernel" id="telemetry"><span class="lay">L0</span><div class="nm">telemetry · snapshot()</div><div class="ds">counter/gauge/timer ltm.* · wm.* · kernel.*</div></div>
+              <div class="node proto" id="dashboard"><span class="lay">L4</span><div class="nm">dashboard (read-only)</div><div class="ds">reads only the telemetry snapshot + status</div></div>
             </div>
           </div>
         </div>
 
-        <div class="col">
-          <div class="layer">
-            <div class="ltag"><b>Daemon</b> · eigener Prozess · REST/OpenAPI · MCP · Dashboard</div>
-            <div class="mods">
-              <div class="mod ad" data-id="daemon_app"><div class="n">app.py</div><div class="f">1174 Z. · /v1/* · /health</div></div>
-              <div class="mod ad" data-id="daemon_auth"><div class="n">auth.py</div><div class="f">176 Z. · Token 0600</div></div>
-              <div class="mod ad" data-id="daemon_jobs"><div class="n">jobs.py</div><div class="f">256 Z. · Ingest-Worker</div></div>
-              <div class="mod ad" data-id="daemon_mcp"><div class="n">mcp.py</div><div class="f">411 Z. · tools/list·call</div></div>
-              <div class="mod ad" data-id="daemon_dash"><div class="n">dashboard/</div><div class="f">394 Z. · liest snapshot()</div></div>
-              <div class="mod ad" data-id="daemon_tools"><div class="n">tools_api.py</div><div class="f">153 Z. · /v1/tools</div></div>
-            </div>
-          </div>
-          <div class="layer">
-            <div class="ltag"><b>Client</b> · die Transportgrenze</div>
-            <div class="mods">
-              <div class="mod ad" data-id="client"><div class="n">client.py</div><div class="f">901 Z. · resolve() · Local/Daemon/degraded</div></div>
-            </div>
-          </div>
-          <div class="layer">
-            <div class="ltag"><b>Flows</b> · reine Orchestratoren</div>
-            <div class="mods">
-              <div class="mod" data-id="flows_explicit"><div class="n">explicit_search.py</div><div class="f">87 Z.</div></div>
-              <div class="mod" data-id="flows_recall"><div class="n">automatic_recall.py</div><div class="f">146 Z.</div></div>
-              <div class="mod" data-id="flows_ctx"><div class="n">context_selection.py</div><div class="f">61 Z.</div></div>
-              <div class="mod" data-id="flows_maint"><div class="n">maintenance.py</div><div class="f">128 Z.</div></div>
-            </div>
-          </div>
+        <!-- RIGHT: context adapters — outside the frames -->
+        <div class="side right">
+          <h3>Context Adapters</h3>
+          <div class="node proto adapter" id="hermesCtx"><span class="lay">L5</span><div class="nm">hermes · ContextEngine</div><div class="ds">select_context = WM; compress → built-in; on_turn_complete</div></div>
+          <div class="node planned adapter" id="openclawCtx"><span class="lay">L5</span><div class="nm">openclaw · context engine</div><div class="ds">later: assemble / afterTurn / compact</div></div>
         </div>
 
-        <div class="col">
-          <div class="layer">
-            <div class="ltag"><b>WM</b> · Arbeitsgedächtnis · store-free</div>
-            <div class="mods">
-              <div class="mod wm" data-id="wm_pin"><div class="n">pinboard.py</div><div class="f">390 Z.</div></div>
-              <div class="mod wm" data-id="wm_recall"><div class="n">recall.py</div><div class="f">310 Z.</div></div>
-              <div class="mod wm" data-id="wm_sel"><div class="n">selection.py</div><div class="f">203 Z.</div></div>
-              <div class="mod wm" data-id="wm_ops"><div class="n">ops.py</div><div class="f">261 Z.</div></div>
-            </div>
-          </div>
-          <div class="layer">
-            <div class="ltag"><b>LTM-Steuerung</b> · rack · search · write · ingest</div>
-            <div class="mods">
-              <div class="mod" data-id="rack"><div class="n">rack.py</div><div class="f">136 Z.</div></div>
-              <div class="mod" data-id="search_flow"><div class="n">search_flow.py</div><div class="f">371 Z.</div></div>
-              <div class="mod" data-id="executor"><div class="n">executor.py</div><div class="f">150 Z.</div></div>
-              <div class="mod" data-id="rrf"><div class="n">rrf.py</div><div class="f">138 Z.</div></div>
-              <div class="mod" data-id="write"><div class="n">write.py</div><div class="f">223 Z.</div></div>
-              <div class="mod" data-id="ingest"><div class="n">ingest.py</div><div class="f">823 Z.</div></div>
-              <div class="mod" data-id="cards"><div class="n">cards · capabilities</div><div class="f">186 Z.</div></div>
-              <div class="mod" data-id="docking"><div class="n">registry · docking · conformance</div><div class="f">2069 Z.</div></div>
-            </div>
-          </div>
-          <div class="layer">
-            <div class="ltag"><b>Backends</b> · 4 built-ins + catalog proxy</div>
-            <div class="mods">
-              <div class="mod" data-id="base_db"><div class="n">base_db.py</div><div class="f">756 Z. · Floor</div></div>
-              <div class="mod" data-id="wiki"><div class="n">wiki.py</div><div class="f">409 Z. · get/put</div></div>
-              <div class="mod" data-id="vec"><div class="n">vec.py</div><div class="f">1001 Z. · add_source</div></div>
-              <div class="mod" data-id="state_epi"><div class="n">state_epi.py</div><div class="f">262 Z. · read-only</div></div>
-              <div class="mod" data-id="cat_proxy"><div class="n">_catalog_proxy.py</div><div class="f">546 Z. · mirror</div></div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="layer" style="margin-top:10px">
-        <div class="ltag"><b>Kernel</b> · geteilt LTM + WM · stdlib-only</div>
-        <div class="mods">
-          <div class="mod" data-id="contracts"><div class="n">contracts.py</div><div class="f">698 Z. · ScopeKey · SearchRequest · Hit · Card · SearchAnswer · Pin/Hint/SelectionPolicy/SelectionResult</div></div>
-          <div class="mod" data-id="paths"><div class="n">paths.py</div><div class="f">429 Z.</div></div>
-          <div class="mod" data-id="config"><div class="n">config.py</div><div class="f">645 Z. · ltm + wm</div></div>
-          <div class="mod" data-id="log"><div class="n">log.py</div><div class="f">45 Z.</div></div>
-          <div class="mod" data-id="events"><div class="n">events.py</div><div class="f">284 Z.</div></div>
-          <div class="mod" data-id="telemetry"><div class="n">telemetry.py</div><div class="f">218 Z. · snapshot()</div></div>
-        </div>
       </div>
     </div>
-  </div>
-
-  <aside class="info" id="info">
-    <div class="empty">Modul anklicken für Details (Datei, Zeilen, Aufgabe).<br><br>Szenario wählen und ▶ Start drücken, um den Fluss Schritt für Schritt zu sehen.</div>
+  </section>
+  <aside>
+    <div class="info-block" id="info"><div class="info-empty">Click a module node for details. Pick a scenario and press ▶ Start.</div></div>
+    <div class="log-block" id="log"></div>
   </aside>
 </main>
 
 <script>
-const MODULES = {
-  provider: {name:"provider.py", path:"memrack_hermes/provider.py", lines:1020, layer:"Hermes-Adapter", desc:"MemoryProvider-Bridge: Hooks (prefetch, sync_turn, on_memory_write, get_tool_schemas/handle_tool_call, …) → client.py. Mode-agnostisch: funktioniert mit embedded- und Daemon-Client identisch."},
-  ctx_engine: {name:"context_engine.py", path:"memrack_hermes/context_engine.py", lines:539, layer:"Hermes-Adapter", desc:"ContextEngine Form A: select_context = WM-Selektion/Tail-Block (flows.context_selection), on_turn_complete = observe/ingest (flows.maintenance), compress delegiert an das Built-in, clone_for_agent teilt den Client."},
-  catalog_loader: {name:"catalog_loader.py", path:"memrack_hermes/catalog_loader.py", lines:81, layer:"Hermes-Adapter", desc:"Registriert den Provider-Loader für den Catalog-Proxy (_catalog_proxy.set_provider_loader): die einzige Stelle, die Hermes-Provider-Loading kennt."},
-  daemon_app: {name:"app.py", path:"daemon/app.py", lines:1174, layer:"Daemon", desc:"REST v1 (/health ohne Auth; /v1/search, /v1/write, /v1/get, /v1/status, /v1/ingest, /v1/jobs/<id>) + OpenAPI. Dispatch-Gate-Order: Loopback → Route → Bearer-Auth → Größe → JSON → Handler. ScopeKey je Operation."},
-  daemon_auth: {name:"auth.py", path:"daemon/auth.py", lines:176, layer:"Daemon", desc:"Token-Lebenszyklus: erzeugen/reuse, Datei 0600, Bearer-Check via hmac.compare_digest, Loopback-only, Token nie im Log."},
-  daemon_jobs: {name:"jobs.py", path:"daemon/jobs.py", lines:256, layer:"Daemon", desc:"Ingest-Worker im Daemon (einziger Store-Eigentümer im Daemon-Modus): Lifecycle start/stop, Loop über ltm/ingest.py, Recovery."},
-  daemon_mcp: {name:"mcp.py", path:"daemon/mcp.py", lines:411, layer:"Daemon", desc:"MCP-Adapter (JSON-RPC): initialize, tools/list, tools/call — dieselbe Registry und Namenskette wie REST/Hermes."},
-  daemon_dash: {name:"dashboard/", path:"daemon/dashboard/__init__.py + index.html", lines:394, layer:"Daemon", desc:"Read-only-Web-UI + /api/overview: Status, Backends/Cards, Queue, Telemetrie-Chips. Einzige Zahlenquelle: kernel.telemetry.snapshot(); scrub_secrets gegen Leaks."},
-  daemon_tools: {name:"tools_api.py", path:"daemon/tools_api.py", lines:153, layer:"Daemon", desc:"GET /v1/tools — ToolSpecs (8 Built-ins + gespiegelte Provider-Tools) als JSON."},
-  client: {name:"client.py", path:"memrack_core/client.py", lines:901, layer:"Client", desc:"Transportgrenze: MemoryClient-Vertrag, LocalMemoryClient (in-process, Store-Eigentümer + Ingest-Worker), DaemonMemoryClient (HTTP), resolve(home, config) = die eine Mode-Auflösung (Loopback GET /health → (\"daemon\", url); konfiguriert+unerreichbar → degraded; sonst embedded)."},
-  flows_explicit: {name:"explicit_search.py", path:"memrack_core/flows/explicit_search.py", lines:87, layer:"Flows", desc:"Orchestrator für Tool-Suche: delegiert an ltm.search_flow (Answer-as-dict, touch-Steuerung), keine eigene Routing-Logik."},
-  flows_recall: {name:"automatic_recall.py", path:"memrack_core/flows/automatic_recall.py", lines:146, layer:"Flows", desc:"Automatischer Recall: Query-Aufbereitung über wm.recall (Generation-Guard), Suche mit touch=False, Treffer → wm.ops.publish auf die Pinnwand."},
-  flows_ctx: {name:"context_selection.py", path:"memrack_core/flows/context_selection.py", lines:61, layer:"Flows", desc:"Snapshot → wm.selection.select → Tail-Block + selected/dropped (Request-only, Historie unverändert)."},
-  flows_maint: {name:"maintenance.py", path:"memrack_core/flows/maintenance.py", lines:128, layer:"Flows", desc:"Turn-Ende: Decay-Tick (immer) → Refresh durch frische Treffer → optional Ingest-Trigger → Telemetrie. Fehler isoliert."},
-  wm_pin: {name:"pinboard.py", path:"memrack_core/wm/pinboard.py", lines:390, layer:"WM", desc:"Pinnwand (store-free): Pins mit ref/backend/content/source/activation/relevance/turn/tokens; Decay −1/Turn; Refresh nur durch frische Treffer; Eviction bei Schwelle; Scope Session/Client; invalidate_targets für Events."},
-  wm_recall: {name:"recall.py", path:"memrack_core/wm/recall.py", lines:310, layer:"WM", desc:"Automatischer Recall: Query-Aufbereitung (User-Text + Pins + Kontext), gestufte Suche über injizierte search_fn, Generation-/Session-Guard verwirft verspätete Ergebnisse."},
-  wm_sel: {name:"selection.py", path:"memrack_core/wm/selection.py", lines:203, layer:"WM", desc:"select(pins, policy) → SelectionResult: Dedupe (hit_key), Priorität, Tokenbudget (estimate_tokens), Hysterese (Default 4/1), stabile Ordnung, dropped mit Gründen."},
-  wm_ops: {name:"ops.py", path:"memrack_core/wm/ops.py", lines:261, layer:"WM", desc:"Agentenneutrale Fläche: observe / recall / publish / snapshot / advance_turn / reset; Telemetrie wm.*; thread-safe."},
-  rack: {name:"rack.py", path:"memrack_core/ltm/rack.py", lines:136, layer:"LTM-Steuerung", desc:"Rack: Backends-Map, Cards (card_for_backend), search/status, replace_backend (unter RLock)."},
-  search_flow: {name:"search_flow.py", path:"memrack_core/ltm/search_flow.py", lines:371, layer:"LTM-Steuerung", desc:"explicit_search: Capability-Routing nur aus Cards (kein hartes Modus-Tupel), Parallel-Fan-out, Fehlerisolierung je Job, RRF, touch, cache_scope (T-056), ehrliche Fehler + Hint."},
-  executor: {name:"executor.py", path:"memrack_core/ltm/executor.py", lines:150, layer:"LTM-Steuerung", desc:"fan_out: Daemon-Threads mit max_workers-Gate, Gesamt-Zeitbudget, Teilresultate, Fehlerisolierung, deterministische Job-Reihenfolge; hängende Jobs blockieren keinen Prozess-Exit."},
-  rrf: {name:"rrf.py", path:"memrack_core/ltm/rrf.py", lines:138, layer:"LTM-Steuerung", desc:"RRF k=60, Collapse per Target (hit_key), deterministischer Tiebreak; rank-Parsing mit Fallback 99 (nie Crash durch kaputte Ranks)."},
-  write: {name:"write.py", path:"memrack_core/ltm/write.py", lines:223, layer:"LTM-Steuerung", desc:"write_fact: Zielwahl explizit > default_backend > base-db > erstes writeable; kind-Validierung (curation→curated); callable(write)-Gate; Event WriteCommitted."},
-  ingest: {name:"ingest.py", path:"memrack_core/ltm/ingest.py", lines:823, layer:"LTM-Steuerung", desc:"ingest_jobs-Queue: enqueue, atomarer Claim (State-Recheck im UPDATE), Worker mit Checkpoints/Resume, Chunk-Manifest-Fingerprint, einheitliche Stuck-Law (worker_live/STALE_RUNNING_S), Replacement per source_ref."},
-  cards: {name:"cards.py · capabilities.py", path:"memrack_core/ltm/cards.py + capabilities.py", lines:186, layer:"LTM-Steuerung", desc:"Card als Datum: card_for_backend(backend, manifest) → kernel-contracts.Card; Capabilities aus callable(...) (search/write/get/pages/ingest), union_modes deterministisch."},
-  docking: {name:"registry.py · docking.py · conformance.py", path:"memrack_core/ltm/registry.py + docking.py + conformance.py", lines:2069, layer:"LTM-Steuerung", desc:"Discovery (builtins + docked manifests, disabled-=park, 2-Pass, Orphan-Shim-Erkennung), Docking-Maschine (probe → draft card + shim → dock → drift → grace/retention), Conformance-Prüflauf (Card-Delivery-Law)."},
-  base_db: {name:"base_db.py", path:"memrack_core/ltm/backends/base_db.py", lines:756, layer:"Backends", desc:"Stdlib-Floor: facts + pointers + FTS5; sha256-Dedupe; write/search(fts, pointers)/get/touch; on_memory_write-Mirror mit Ownership; 0600/0700 über kernel.paths."},
-  wiki: {name:"wiki.py", path:"memrack_core/ltm/backends/wiki.py", lines:409, layer:"Backends", desc:"WikiIndex (stat-first rescan, Tombstones, Snippets, L<n>-Targets), search_flow fts; get(target) ganze Seite, put(target, content, base_rev) mit conflict/written/created und Pfad-Containment."},
-  vec: {name:"vec.py", path:"memrack_core/ltm/backends/vec.py", lines:1001, layer:"Backends", desc:"Vektor-Backend: Chunking + Sidecar-Kontext-Header, sqlite-vec (lazy), Embed-Client (ollama/nomic), add_source/ingest_status/remove_source, get/touch; async Queue in ingest.py."},
-  state_epi: {name:"state_epi.py", path:"memrack_core/ltm/backends/state_epi.py", lines:262, layer:"Backends", desc:"state-episodic: read-only über Hermes state.db, mode episodic, get(target); ehrliche Degradation ohne state.db."},
-  cat_proxy: {name:"_catalog_proxy.py", path:"memrack_core/ltm/backends/_catalog_proxy.py", lines:546, layer:"Backends", desc:"CatalogProxyBackend (mirror-not-rebuild): dockt installierten, inaktiven Katalog-Provider als Backend; prefetch-Fusion, system_prompt_block mit Herkunfts-Header, Tool-Mirror via namechain, Decision-Laws fail-closed, Loader-Seam."},
-  contracts: {name:"contracts.py", path:"memrack_core/kernel/contracts.py", lines:698, layer:"Kernel", desc:"Typen (geteilt LTM+WM): ScopeKey, SearchRequest, Hit, Card (+get/pages/ingest), SearchAnswer, IngestJob, Pin/Hint/SelectionPolicy/SelectionResult; hit_key, union_modes, estimate_tokens, query_tokens."},
-  paths: {name:"paths.py", path:"memrack_core/kernel/paths.py", lines:429, layer:"Kernel", desc:"Scope-Verzeichnisse (0700), Datei-Rechte (0600), Containment (Symlink-sicher), atomic_write_text, default_hermes_home."},
-  config: {name:"config.py", path:"memrack_core/kernel/config.py", lines:645, layer:"Kernel", desc:"Eine Config-Wahrheit je Modus: Abschnitte ltm + wm, fail-closed, unknown lossless, non-finite ablehnend."},
-  log: {name:"log.py", path:"memrack_core/kernel/log.py", lines:45, layer:"Kernel", desc:"Logger, keine Prints."},
-  events: {name:"events.py", path:"memrack_core/kernel/events.py", lines:284, layer:"Kernel", desc:"Synchroner Event-Seam: WriteCommitted, TurnCompleted, IngestEnqueued, MembershipChanged; Fehlerisolierung je Subscriber."},
-  telemetry: {name:"telemetry.py", path:"memrack_core/kernel/telemetry.py", lines:218, layer:"Kernel", desc:"Metrik-Registry Counter/Gauge/Timer in ltm.* / wm.* / kernel.*; deterministischer snapshot() — einzige Zahlenquelle für Dashboard & Adapter."}
-};
+(function () {
+  "use strict";
 
-const SCENARIOS = [
-  {
-    id: "explicit_search", title: "Explicit Search",
-    line: "Agent ruft memrack_search — Routing aus Cards, paralleler Fan-out, RRF, Heat-Touch, Answer zurück",
-    steps: [
-      {hot:["provider"], links:[], text:"Agent ruft das Tool memrack_search. provider.py (MemoryProvider-Bridge) nimmt den Tool-Call an — mode-agnostisch, egal ob embedded oder Daemon-Client."},
-      {hot:["provider","tools_reg"], links:[["provider","tools_reg"]], text:"Registry: ToolSpec memrack_search mit Schema; Handler validiert Args (limit/mode) und ruft den Client."},
-      {hot:["tools_reg","flows_explicit"], links:[["tools_reg","flows_explicit"]], text:"flows/explicit_search.run → delegiert an ltm.search_flow (keine eigene Routing-Logik, keine versteckten Sonderwege)."},
-      {hot:["flows_explicit","search_flow","cards"], links:[["flows_explicit","search_flow"],["search_flow","cards"]], text:"search_flow: SearchRequest validiert. Modi/Routing NUR aus den Cards (union_modes) — kein hartes _SEARCH_MODES-Tupel. Unbekannter Modus/Backend → ehrlicher Fehler mit Hint."},
-      {hot:["search_flow","executor"], links:[["search_flow","executor"]], text:"executor.fan_out: je (Backend × Mode) ein Job auf Daemon-Threads, max_workers-Gate, Gesamt-Zeitbudget, Teilresultate, Fehlerisolierung."},
-      {hot:["executor","base_db","wiki","vec","state_epi"], links:[["executor","base_db"],["executor","wiki"],["executor","vec"],["executor","state_epi"]], text:"Backend-Jobs laufen parallel: base_db (fts, pointers), wiki (fts), vec (vec), state_epi (episodic). Jeder Aufruf bekommt mode + limit; Fehler landen als engine_errors, andere laufen weiter."},
-      {hot:["rrf"], links:[["base_db","rrf"],["vec","rrf"]], text:"rrf.rrf_merge: RRF k=60, Collapse per Target (hit_key), deterministischer Tiebreak; kaputte ranks → Fallback 99, nie Crash."},
-      {hot:["search_flow","telemetry"], links:[["rrf","search_flow"]], text:"touch=True setzt Heat (hits++ je int-id); cache_scope(req, chosen, effective, rack_wide) bildet den Scope-Key fürs Cache-Gate (T-056). Telemetrie zählt ltm.* Latenz/Treffer."},
-      {hot:["search_flow","provider"], links:[["search_flow","provider"]], text:"SearchAnswer (hits, ms, engine_errors, rack_status, hint, cached=false) geht zurück — der Adapter formatiert nicht um (Wire-Form bleibt kompatibel)."}
-    ]
-  },
-  {
-    id: "modes", title: "Embedded vs. Daemon",
-    line: "Ein Store-Eigentümer: client.resolve fragt /health — Daemon gesund ⇒ (\"daemon\", url) ⇒ Plugin fragt nur die URL",
-    steps: [
-      {hot:["client","provider"], links:[["provider","client"]], text:"Plugin-Init: der Adapter fragt client.resolve(home, config, timeout=0.2) — die einzige Mode-Auflösung."},
-      {hot:["client","daemon_app"], links:[["client","daemon_app"]], text:"resolve probe: GET http://127.0.0.1:<port>/health (Loopback, kurz, ohne Token). Antwort {ok:true, mode:\"daemon\"} ⇒ (\"daemon\", url)."},
-      {hot:["client"], links:[], text:"make_client: DaemonMemoryClient (HTTP). Das Plugin fasst den Store NICHT an — der Daemon-Prozess ist der einzige Store-Eigentümer (Ingest-Worker nur dort)."},
-      {hot:["client","daemon_app","daemon_auth"], links:[["client","daemon_app"]], text:"POST /v1/search mit Bearer-Token. Gate-Order in app.dispatch: Loopback-Peer → Route (404/405) → Bearer (401) → Größe (413) → JSON (400) → Handler."},
-      {hot:["daemon_auth","daemon_app"], links:[["daemon_auth","daemon_app"]], text:"auth.py: Token 0600, hmac.compare_digest, nie im Log. resolve_scope: ScopeKey (hermes_home/Profil/Agent-Identity) je Operation — Cross-Scope wird abgelehnt."},
-      {hot:["daemon_app","search_flow","rack"], links:[["daemon_app","search_flow"]], text:"Daemon ruft dieselbe Service-Schicht (rack/search_flow/flows) — Antwort als JSON über HTTP zurück."},
-      {hot:["client","flows_explicit"], links:[["client","flows_explicit"]], text:"Andere Zweige: Daemon KONFIGURIERT aber unerreichbar ⇒ degraded (ehrlich, kein stiller Lokal-Fallback!). Keine Daemon-Config ⇒ embedded: LocalMemoryClient in-process, dieser Prozess besitzt Store + Ingest-Worker."},
-      {hot:["client","daemon_jobs","ingest"], links:[["daemon_jobs","ingest"]], text:"Im Daemon-Modus läuft der Ingest-Worker in daemon/jobs.py; im embedded Modus startet ihn der LocalMemoryClient. Nie zwei Worker zugleich."}
-    ]
-  },
-  {
-    id: "automatic_recall", title: "Automatic Recall",
-    line: "Turn-Eingabe → wm.recall (Generation-Guard) → Suche (touch=False) → Pinnwand → Selektion → EIN Block",
-    steps: [
-      {hot:["provider"], links:[], text:"Hook provider.prefetch(query, session_id) — einmal je Turn, vor dem Modellaufruf."},
-      {hot:["provider","flows_recall"], links:[["provider","flows_recall"]], text:"flows/automatic_recall.run: Query-Aufbereitung (User-Text + aktive Pins + Kontext); Suchfunktion wird mit touch=False gerufen (Recall schreibt keine Heat)."},
-      {hot:["flows_recall","wm_recall"], links:[["flows_recall","wm_recall"]], text:"wm/recall: gestufte Suche (fts/pointers sofort, vec vorgewärmt), Generation-/Session-Guard: verspätete Antworten einer alten Generation werden verworfen."},
-      {hot:["wm_recall","search_flow"], links:[["wm_recall","search_flow"]], text:"Injizierte search_fn = ltm.search_flow.explicit_search (bzw. Client.search) — WM importiert nie LTM-Interna."},
-      {hot:["wm_recall","wm_ops","wm_pin"], links:[["wm_recall","wm_ops"],["wm_ops","wm_pin"]], text:"wm.ops.publish: Treffer werden Pins (ref, backend, content, source, tokens, turn). pinboard.seed/refresh — Refresh nur durch frische Treffer."},
-      {hot:["wm_sel"], links:[["wm_pin","wm_sel"]], text:"wm/selection.select: Dedupe (hit_key), Priorität, Tokenbudget (estimate_tokens), Hysterese (4/1), stabile Reihenfolge → Tail-Block + dropped-Liste mit Gründen."},
-      {hot:["provider","ctx_engine"], links:[["wm_sel","provider"]], text:"Der Adapter injiziert EINEN Block (prefetch-Schiene oder select_context — nie Doppel-Injektion)."},
-      {hot:["wm_pin","wm_ops","telemetry"], links:[["wm_ops","wm_pin"]], text:"Turn-Ende: advance_turn → Pinnwand-Decay −1/Turn, Eviction unter Schwelle, Scope-Reset bei Session-Wechsel; Telemetrie wm.* (Hints, Pins, Hit-Ratio)."}
-    ]
-  },
-  {
-    id: "context_selection", title: "Context Selection",
-    line: "WM-Snapshot → Dedupe/Priorität/Budget/Hysterese → stabiler Tail-Block (Request-only)",
-    steps: [
-      {hot:["ctx_engine"], links:[], text:"ContextEngine.select_context: der Host fragt an, welcher Kontext in den Prompt gehört."},
-      {hot:["ctx_engine","flows_ctx"], links:[["ctx_engine","flows_ctx"]], text:"flows/context_selection.run: Request-only — Historie bleibt unverändert, nur dieser Request bekommt den Block."},
-      {hot:["flows_ctx","wm_ops","wm_pin"], links:[["flows_ctx","wm_ops"]], text:"wm.ops.snapshot() liest die Pinnwand (Pin-Daten, unter Lock)."},
-      {hot:["wm_sel"], links:[["wm_pin","wm_sel"]], text:"wm.selection.select: Priorität → Tokenbudget → Hysterese 4/1 (Flackern vermeiden) → stabile Reihenfolge → tail_block + selected + dropped."},
-      {hot:["telemetry","daemon_dash"], links:[["wm_sel","telemetry"],["telemetry","daemon_dash"]], text:"Zähler wm.* (selected/evicted Tokens, Hysterese-Skips). Das Dashboard liest ausschließlich kernel.telemetry.snapshot()."}
-    ]
-  },
-  {
-    id: "maintenance", title: "Memory Maintenance",
-    line: "Turn abgeschlossen → Decay-Tick → Refresh → Ingest-Trigger → Telemetrie",
-    steps: [
-      {hot:["provider","ctx_engine"], links:[], text:"Turn zu Ende: provider.sync_turn und/oder context_engine.on_turn_complete."},
-      {hot:["flows_maint"], links:[["provider","flows_maint"],["ctx_engine","flows_maint"]], text:"flows/maintenance.run: Decay-Tick (immer) → Refresh durch frische Treffer (falls übergeben) → optionaler Ingest-Trigger → Telemetrie."},
-      {hot:["flows_maint","wm_ops","wm_pin"], links:[["flows_maint","wm_ops"]], text:"wm.ops.advance_turn: Pinnwand-Decay −1 je Turn, Eviction unter Schwelle, Scope-Reset bei Session-Wechsel."},
-      {hot:["flows_maint","ingest","write"], links:[["flows_maint","ingest"]], text:"Ingest-Trigger (injizierte ingest_fn): enqueue in ingest_jobs. Fehler isoliert — ein kaputter Trigger killt nicht den Turn-Abschluss."},
-      {hot:["telemetry"], links:[["flows_maint","telemetry"]], text:"kernel.telemetry: ltm.*/wm.* Zähler aktualisiert; snapshot() deterministisch fürs Dashboard."}
-    ]
-  },
-  {
-    id: "ingest", title: "Ingest (vec async)",
-    line: "source_ref → ingest_jobs → Worker (Claim atomar) → Chunks + Checkpoint (Fingerprint) → mode=vec",
-    steps: [
-      {hot:["tools_reg","provider"], links:[["provider","tools_reg"]], text:"Agent ruft memrack_vec_add (oder Backend.add_source) mit source_ref und text/path."},
-      {hot:["tools_reg","ingest","vec"], links:[["tools_reg","ingest"]], text:"ltm/ingest.enqueue: ingest_jobs-Zeile (queued), alter Checkpoint (idx_meta) weg; Re-Ingest auf denselben source_ref ersetzt per Replacement-Law."},
-      {hot:["daemon_jobs","ingest"], links:[["daemon_jobs","ingest"]], text:"Worker (daemon/jobs.py im Daemon-Modus, sonst embedded): Claim atomar (State-Recheck state='queued' im UPDATE); Stuck-Law: worker_live ODER Alter > STALE_RUNNING_S (15 min)."},
-      {hot:["vec"], links:[["ingest","vec"]], text:"vec.py: Chunking (chunk_chars/overlap), Sidecar-Kontext-Header, Embed-Batch (ollama/nomic, injizierbarer Embedder), sqlite-vec (lazy import)."},
-      {hot:["ingest","vec"], links:[["vec","ingest"]], text:"_commit_batch: Chunk-Rows + Checkpoint + Zähler in EINER Transaktion; Checkpoint trägt den Fingerprint der Chunk-Manifeste → Resume nur bei Job-ID+total+Fingerprint, sonst Partial-Cleanup + Neustart."},
-      {hot:["search_flow","vec"], links:[["vec","search_flow"]], text:"Fertige Chunks erscheinen in search_flow im Mode vec — der nächste Recall (touch=False) findet sie."}
-    ]
-  },
-  {
-    id: "write_mirror", title: "Write & Mirror",
-    line: "Tool oder Memory-Hook → write_fact (Zielwahl) → base_db (sha256-Dedupe, RYW) → Event → Pinnwand-Invalidierung",
-    steps: [
-      {hot:["provider","tools_reg"], links:[["provider","tools_reg"]], text:"Zwei Eintritte: Agent-Tool memrack_write ODER Host-Hook provider.on_memory_write (Mirror der builtin-Memory)."},
-      {hot:["tools_reg","write","client"], links:[["tools_reg","write"]], text:"ltm/write.write_fact: Zielwahl explizit > default_backend > base-db > erstes Backend mit callable(write); kind-Validierung (curation→curated); Fehler als Fehler-dict."},
-      {hot:["write","base_db"], links:[["write","base_db"]], text:"base_db.write: content strippen, sha256-Dedupe (INSERT OR IGNORE), target_hint oder base-db:<id>, FTS-Inkremental, commit — read-your-write."},
-      {hot:["events","kernel_events"], links:[["write","events"]], text:"Event WriteCommitted über den synchronen Event-Seam; Subscriber-Fehler werden isoliert."},
-      {hot:["wm_pin"], links:[["events","wm_pin"]], text:"Pinnwand-Invalidierung: betroffene Targets fliegen aus dem WM-Buffer (invalidate_targets(backend)); nächster Recall holt frisch."}
-    ]
-  },
-  {
-    id: "tool_mirror", title: "Tool Mirror (Catalog-Provider)",
-    line: "Dock-Shim → _catalog_proxy → 64-Cap-Namenskette → Mirror-Map → Provider.handle_tool_call",
-    steps: [
-      {hot:["docking","cat_proxy"], links:[["docking","cat_proxy"]], text:"docking.write_draft_card schreibt Karte (backends.d/<provider>.yaml) + Binding-Shim; DEFAULT_ADAPTER_MODULE zeigt aufs Kernmodul _catalog_proxy."},
-      {hot:["cat_proxy","catalog_loader"], links:[["cat_proxy","catalog_loader"]], text:"Shim → from_dock(provider): Proxy-Backend mit Name + Dock-Marker; der Provider-Loader kommt über set_provider_loader (registriert der Adapter in catalog_loader.py)."},
-      {hot:["tools_nc"], links:[["cat_proxy","tools_nc"]], text:"tools/namechain: memrack__<provider>__<tool> → >64 Zeichen: mr__… → >64: mr__<p>__<t>__<hash4>; Kollision ⇒ MirrorNameError fail-closed."},
-      {hot:["tools_mir","cat_proxy"], links:[["tools_nc","tools_mir"]], text:"tools/mirror: MirrorMap effektiv↔Original; Decision-Law aus der Karte (mirror_decision, fail-closed off). Original-Toolnamen werden abgelehnt."},
-      {hot:["provider","cat_proxy"], links:[["tools_mir","provider"]], text:"dispatch mappt effektiv → Original und ruft provider.handle_tool_call — mirror-not-rebuild, der Provider behält Store/Config/Deps."}
-    ]
-  }
+  const SCENARIOS = [
+  "Explicit Search — memory adapter → tool registry → client → LTM flow → capability routing → parallel backends → RRF → cache_scope → answer",
+  "Embedded vs Daemon — client.resolve() probes loopback /health: daemon healthy → (\"daemon\", url), plugin asks the URL; daemon down while configured → degraded, no silent local second store",
+  "Automatic Recall — prefetch → automatic_recall → wm.recall (generation guard) → search with touch=False → publish → pinboard → selection → ONE block",
+  "Context Selection — context adapter calls select_context() → pinboard snapshot → dedupe/priority/budget/hysteresis → stable tail block (request-only)",
+  "Memory Maintenance — turn complete → decay tick (always) → refresh via fresh hits → ingest trigger → telemetry",
+  "MCP Tools (third-party agent) — Codex/Claude connects to the daemon MCP endpoint: tools/list shows the same registry, tools/call → service layer → LTM search flow",
+  "Tool Mirror (docked catalog provider) — CatalogProxyBackend in the rack; tools mirrored under the 64-cap namechain, calls dispatch back to the provider's original tool",
+  "Ingest (vec async) — source_ref → ingest_jobs → worker (atomic claim) → chunks + checkpoint (fingerprint) → mode=vec"
 ];
+  const STEPS = {
+  "0": [
+    {
+      "node": "hermesProv",
+      "module": "hermes · MemoryProvider",
+      "text": "Tool call memrack_search(query='…', mode='all', limit=3) with ScopeKey. provider.py bridges the hook — mode-agnostic, embedded or daemon client."
+    },
+    {
+      "node": "tools",
+      "module": "tools · registry",
+      "text": "ToolSpec memrack_search (8 built-ins, tools/registry.py) validates args and calls the client."
+    },
+    {
+      "node": "client",
+      "module": "MemoryClient",
+      "text": "LocalMemoryClient (embedded) delegates to flows.explicit_search — or DaemonMemoryClient posts /v1/search (see 'Embedded vs Daemon')."
+    },
+    {
+      "node": "flowSearch",
+      "module": "explicit_search flow",
+      "text": "flows/explicit_search.run → ltm.search_flow.explicit_search — the flow delegates, it has no routing logic of its own."
+    },
+    {
+      "node": "cap",
+      "module": "rack · capabilities",
+      "text": "Capability routing from the cards (union_modes): no hardcoded _SEARCH_MODES. Unknown mode or backend → honest error + hint."
+    },
+    {
+      "node": "executor",
+      "module": "executor",
+      "text": "fan_out: one job per (backend × mode), daemon threads, max_workers gate, total budget 2 s, errors isolated per job."
+    },
+    {
+      "node": "backends",
+      "module": "backends",
+      "text": "base-db fts/pointers, wiki fts, vec vec, state-epi episodic — each job gets mode + limit."
+    },
+    {
+      "node": "rrf",
+      "module": "rrf",
+      "text": "rrf_merge: RRF 60, collapse per target (hit_key), deterministic tiebreak; bad ranks fall back to 99 — never a crash."
+    },
+    {
+      "node": "cacheScope",
+      "module": "cache_scope",
+      "text": "cache_scope(req, chosen, effective, rack_wide) — only a matching scope may serve from cache (T-056); touch bumps heat (hits++)."
+    },
+    {
+      "node": "hermesProv",
+      "module": "hermes · MemoryProvider",
+      "text": "SearchAnswer (hits, ms, engine_errors, rack_status, hint) goes back — the adapter does not reshape the wire."
+    }
+  ],
+  "1": [
+    {
+      "node": "hermesProv",
+      "module": "hermes · MemoryProvider",
+      "text": "Plugin init: the adapter asks client.resolve(home, config, timeout=0.2) — the one mode resolution."
+    },
+    {
+      "node": "client",
+      "module": "MemoryClient · resolve",
+      "text": "Loopback GET /health (no token). Answer {ok:true, mode:\"daemon\"} ⇒ ('daemon', url). Short timeout (0.2 s)."
+    },
+    {
+      "node": "client",
+      "module": "DaemonMemoryClient",
+      "text": "make_client → DaemonMemoryClient (HTTP). The plugin never opens the store — the daemon process is the single store owner."
+    },
+    {
+      "node": "daemonApi",
+      "module": "daemon · REST /v1",
+      "text": "POST /v1/search with Bearer. Gate order: loopback peer → route (404/405) → auth (401) → size (413) → JSON (400) → handler; ScopeKey on every operation."
+    },
+    {
+      "node": "tools",
+      "module": "tools · registry",
+      "text": "Both modes expose the same ToolSpecs — the adapter only formats them as function-calling schemas."
+    },
+    {
+      "node": "flowSearch",
+      "module": "explicit_search flow",
+      "text": "The daemon runs the same service layer (rack / search_flow / flows) — one code path, two transports."
+    },
+    {
+      "node": "backends",
+      "module": "backends",
+      "text": "Stores in the profile scope dir (embedded) or the daemon scope root (daemon)."
+    },
+    {
+      "node": "client",
+      "module": "MemoryClient · fallback",
+      "text": "Daemon configured but unreachable ⇒ degraded: honest notice, NO silent fallback to a second local store. No daemon config ⇒ embedded: LocalMemoryClient owns store + ingest worker.",
+      "warn": true
+    },
+    {
+      "node": "ingest",
+      "module": "ingest · worker ownership",
+      "text": "The worker lives where the store owner lives: daemon/jobs.py in daemon mode, the embedded client otherwise — never two workers."
+    }
+  ],
+  "2": [
+    {
+      "node": "hermesProv",
+      "module": "hermes · MemoryProvider",
+      "text": "Turn input observed (observe / sync_turn) — provider.prefetch / queue_prefetch runs once per turn."
+    },
+    {
+      "node": "flowRecall",
+      "module": "automatic_recall",
+      "text": "Query prep: user text + active pins + context. The injected search_fn is called with touch=False — recall never bumps heat."
+    },
+    {
+      "node": "wmRecall",
+      "module": "wm · recall",
+      "text": "Tiered search: fts/pointers first, vec warm; the generation/session guard discards late results of a superseded generation."
+    },
+    {
+      "node": "searchFlow",
+      "module": "explicit_search (injected)",
+      "text": "Injected search callable = ltm.search_flow.explicit_search (or client.search) — WM imports no LTM internals."
+    },
+    {
+      "node": "executor",
+      "module": "executor",
+      "text": "Fast tier fan-out: fts + pointers in parallel."
+    },
+    {
+      "node": "backends",
+      "module": "backends",
+      "text": "base-db fts/pointers return immediately; vec is launched for the slow tier."
+    },
+    {
+      "node": "pinboard",
+      "module": "pinboard",
+      "text": "wm.ops.publish → pins (ref, backend, content, source, tokens, turn). seed/refresh only through fresh hits; hit_key collapse keeps duplicates as one pin."
+    },
+    {
+      "node": "wmSelect",
+      "module": "wm · selection",
+      "text": "Dedupe → priority → token budget (estimate_tokens) → hysteresis (4/1) → stable order → tail block + dropped with reasons."
+    },
+    {
+      "node": "hermesCtx",
+      "module": "hermes · ContextEngine",
+      "text": "The adapter injects ONE block — prefetch rail or select_context rail, never double injection."
+    },
+    {
+      "node": "pinboard",
+      "module": "pinboard · turn end",
+      "text": "advance_turn(): every pin −1, eviction below threshold, scope reset on session switch; telemetry wm.*."
+    }
+  ],
+  "3": [
+    {
+      "node": "hermesCtx",
+      "module": "hermes · ContextEngine",
+      "text": "Host calls select_context(request_messages, conversation_messages, incoming_message, budget_tokens) — request-only."
+    },
+    {
+      "node": "flowSelect",
+      "module": "context_selection",
+      "text": "flows/context_selection.run: snapshot → wm.selection.select → tail block + selected/dropped."
+    },
+    {
+      "node": "pinboard",
+      "module": "pinboard",
+      "text": "wm.ops.snapshot() reads the pinboard under lock."
+    },
+    {
+      "node": "wmSelect",
+      "module": "wm · selection",
+      "text": "Prior active pins keep their order (cache stability); entering needs enter_score 4, staying only keep_score 1; the budget pass never drops an active item for a newcomer; overflow is dropped with reason."
+    },
+    {
+      "node": "wmOps",
+      "module": "wm · ops",
+      "text": "Request replaced for ONE provider call; persisted history is never written."
+    },
+    {
+      "node": "hermesCtx",
+      "module": "hermes · ContextEngine",
+      "text": "Tail block appended at the request tail — cached prefix untouched; compress() still delegates to the built-in compressor."
+    },
+    {
+      "node": "telemetry",
+      "module": "telemetry",
+      "text": "wm.* counters: selected/evicted tokens, hysteresis skips, hit ratio."
+    }
+  ],
+  "4": [
+    {
+      "node": "hermesProv",
+      "module": "hermes · MemoryProvider",
+      "text": "Turn complete: provider.sync_turn (and/or context_engine.on_turn_complete) — observation only, best effort."
+    },
+    {
+      "node": "flowMaint",
+      "module": "maintenance",
+      "text": "Maintenance flow: decay ALWAYS runs; refresh and ingestion are conditional."
+    },
+    {
+      "node": "pinboard",
+      "module": "pinboard",
+      "text": "advance_turn(): every pin −1; pins reaching 0 are evicted; nothing here writes to LTM."
+    },
+    {
+      "node": "pinboard",
+      "module": "pinboard · refresh",
+      "text": "Refresh only through fresh backend results — presence on the board never refreshes."
+    },
+    {
+      "node": "ingest",
+      "module": "ingest trigger",
+      "text": "Optional ingest trigger (injected ingest_fn) → enqueue in ingest_jobs. Trigger errors are isolated."
+    },
+    {
+      "node": "telemetry",
+      "module": "telemetry",
+      "text": "ltm.* / wm.* counters updated; snapshot() deterministic for the dashboard."
+    }
+  ],
+  "5": [
+    {
+      "node": "mcpClient",
+      "module": "MCP client · Codex/Claude",
+      "text": "A third-party agent connects to the daemon MCP endpoint — no Hermes plugin, only scope/token configured."
+    },
+    {
+      "node": "tools",
+      "module": "tools · registry",
+      "text": "MCP tools/list returns the SAME ToolSpecs the Hermes adapter exports: one definition, every front-end."
+    },
+    {
+      "node": "daemonMcp",
+      "module": "daemon · MCP",
+      "text": "MCP tools/call is a thin translation onto the service layer — same registry, same name chain, same auth."
+    },
+    {
+      "node": "flowSearch",
+      "module": "explicit_search flow",
+      "text": "The same explicit search flow runs: capability routing from the cards, no special MCP path."
+    },
+    {
+      "node": "executor",
+      "module": "executor",
+      "text": "Parallel fan-out over the rack (budget 2 s, partial results on error)."
+    },
+    {
+      "node": "backends",
+      "module": "backends",
+      "text": "base-db fts/pointers + vec."
+    },
+    {
+      "node": "rrf",
+      "module": "rrf",
+      "text": "RRF 60 merge, collapse, deterministic order, cut to limit."
+    },
+    {
+      "node": "tools",
+      "module": "tools · registry",
+      "text": "Answer mapped to the MCP tool-result shape. Working memory stays off for pure MCP clients — by design."
+    }
+  ],
+  "6": [
+    {
+      "node": "backends",
+      "module": "backends · docked proxy",
+      "text": "A docked catalog provider sits in the rack as CatalogProxyBackend (_catalog_proxy.py) — mirror_decision=mirror recorded in its card (fail-closed off when undecided)."
+    },
+    {
+      "node": "namechain",
+      "module": "mirror · namechain",
+      "text": "Deterministic 64-cap chain: memrack__<provider>__<tool> → mr__… → mr__<p>__<t>__<hash4>; digest from provider+tool, never registration order (prompt-cache stable)."
+    },
+    {
+      "node": "namechain",
+      "module": "namechain · ensure_unique",
+      "text": "ensure_unique() is fail-closed: two registrations sharing one effective name abort with MirrorNameError — no silent dedupe."
+    },
+    {
+      "node": "tools",
+      "module": "tools · registry",
+      "text": "get_tool_schemas returns the 8 built-ins plus the docked provider's mirrored tools; original provider names never reach the host."
+    },
+    {
+      "node": "mirror",
+      "module": "tools · mirror",
+      "text": "dispatch maps effective → original name and rejects original names; mirror decision comes from the card."
+    },
+    {
+      "node": "backends",
+      "module": "backends · provider",
+      "text": "provider.handle_tool_call is called with the ORIGINAL tool name — mirror, not rebuild: the provider keeps its own store/config/deps."
+    }
+  ],
+  "7": [
+    {
+      "node": "tools",
+      "module": "tools · registry",
+      "text": "Tool memrack_vec_add (or backend.add_source) with source_ref + path/text."
+    },
+    {
+      "node": "ingest",
+      "module": "ingest · enqueue",
+      "text": "ltm/ingest.enqueue: ingest_jobs row (queued), old checkpoint cleared; re-ingest replaces per source_ref."
+    },
+    {
+      "node": "daemonApi",
+      "module": "daemon · jobs worker",
+      "text": "Worker (daemon/jobs.py in daemon mode, embedded client otherwise): claim is atomic (state='queued' recheck in the UPDATE); stuck law: worker_live OR age > STALE_RUNNING_S."
+    },
+    {
+      "node": "backends",
+      "module": "vec · embed",
+      "text": "vec.py: chunking + sidecar context header + embed batch (ollama/nomic, injectable embedder) + sqlite-vec (lazy import)."
+    },
+    {
+      "node": "ingest",
+      "module": "ingest · checkpoint",
+      "text": "_commit_batch: rows + checkpoint (fingerprint of the chunk manifests) + counters in ONE transaction; resume only on job-id + total + fingerprint, else partial cleanup + restart."
+    },
+    {
+      "node": "searchFlow",
+      "module": "explicit_search flow",
+      "text": "Finished chunks show up in mode=vec on the next search or recall."
+    }
+  ]
+  };
+  const MODULE_INFO = {
+  "hermesProv": [
+    "hermes · MemoryProvider",
+    "memory adapter · L5 · built",
+    "memrack_hermes/provider.py (1020 Z.): MemoryProvider bridge. Hooks (prefetch/queue_prefetch, sync_turn, on_turn_start, on_session_switch, on_session_end, on_pre_compress, on_memory_write, get_tool_schemas, handle_tool_call, …) map onto client/flows/tools. Mode-agnostic: identical behaviour with embedded or daemon client. Rule: no double injection — one rail (prefetch or select_context).",
+    "Docking: memrack_hermes/provider.py; Hermes imports only in memrack_hermes."
+  ],
+  "hermesCtx": [
+    "hermes · ContextEngine",
+    "context adapter · L5 · built",
+    "memrack_hermes/context_engine.py (539 Z.): ContextEngine Form A. compress()/should_compress() delegate to the built-in compressor (lazy); select_context() = flows.context_selection (tail block, request-only); on_turn_complete() = observe/ingest (flows.maintenance); clone_for_agent() returns a cheap clone sharing the client.",
+    "Docking: memrack_hermes/context_engine.py."
+  ],
+  "mcpClient": [
+    "MCP client · Codex/Claude",
+    "memory adapter · external · no plugin",
+    "Any MCP-capable agent is a memory adapter without a plugin: it connects to the daemon MCP endpoint (/mcp), sees the registry's tools and calls them. Read-only search by default; working memory does not run for pure MCP clients.",
+    "Docking: daemon/mcp.py (initialize, tools/list, tools/call) + tools/registry.py."
+  ],
+  "openclawMem": [
+    "openclaw · memory capability",
+    "memory adapter · later reference client",
+    "Later second reference client. Mapping to verify: registerMemoryCapability plus the agent-neutral WM ops observe/recall/publish/snapshot/advance_turn/reset.",
+    "Docking: not built — spike only."
+  ],
+  "openclawCtx": [
+    "openclaw · context engine",
+    "context adapter · later reference client",
+    "Later second context adapter. Mapping to verify: assemble ↔ select_context, afterTurn ↔ on_turn_complete, compact ↔ compress.",
+    "Docking: not built — spike only."
+  ],
+  "client": [
+    "MemoryClient",
+    "runtime · L3 · built",
+    "memrack_core/client.py (901 Z.): MemoryClient contract + LocalMemoryClient (in-process, owns the rack, WM ops and ingest worker) + DaemonMemoryClient (HTTP, no store access) + resolve(home, config) — the one mode resolution: loopback GET /health ok ⇒ ('daemon', url); configured but unreachable ⇒ degraded (no silent local fallback); no daemon config ⇒ embedded.",
+    "Docking: memrack_core/client.py; plugins ask only resolve()/make_client()."
+  ],
+  "tools": [
+    "tools · registry",
+    "interface · L4 · built",
+    "memrack_core/tools/registry.py (854 Z.): ToolSpec(name, description, params_schema, handler) + the 8 built-in tools (memrack_search, memrack_write, memrack_status, memrack_import, memrack_dock, memrack_vec_add, memrack_buffer_read, memrack_card_review) with compatible wire shapes. Front-ends are thin exporters: Hermes schemas, MCP tools/list, REST /v1/tools.",
+    "Docking: memrack_core/tools/registry.py; exporters in memrack_hermes and daemon/."
+  ],
+  "namechain": [
+    "mirror · namechain",
+    "interface · L4 · built",
+    "memrack_core/tools/namechain.py (151 Z.): 64-cap chain memrack__<provider>__<tool> → mr__<provider>__<tool> → mr__<p>__<t>__<hash4> (sha256 of provider+tool, never registration order). ensure_unique() is fail-closed: MirrorNameError on collision. Single implementation — docking and the catalog proxy use it.",
+    "Docking: memrack_core/tools/namechain.py."
+  ],
+  "mirror": [
+    "tools · mirror",
+    "interface · L4 · built",
+    "memrack_core/tools/mirror.py (238 Z.): MirrorMap effective↔original, schema rewrite, dispatch back to provider.handle_tool_call; original names are rejected; the mirror decision comes from the card (mirror_decision, fail-closed off when undecided).",
+    "Docking: memrack_core/tools/mirror.py; used by _catalog_proxy.py."
+  ],
+  "daemonApi": [
+    "daemon · REST /v1",
+    "interface · L4 · built",
+    "daemon/app.py (1174 Z.) + auth.py (176 Z.) + jobs.py (256 Z.) + store_migrate.py (102 Z.): REST v1 (/health without auth; /v1/search|write|get|status|ingest|jobs/<id>) + OpenAPI. Gate order: loopback peer → route → Bearer auth → size → JSON → handler. Loopback token 0600 (hmac.compare_digest, never logged), ScopeKey per operation, ingest worker lifecycle.",
+    "Docking: daemon/app.py, auth.py, jobs.py."
+  ],
+  "daemonMcp": [
+    "daemon · MCP + /v1/tools",
+    "interface · L4 · built",
+    "daemon/mcp.py (411 Z.) + tools_api.py (153 Z.): MCP adapter (initialize, tools/list, tools/call) over the same registry and name chain; GET /v1/tools = the same ToolSpecs as JSON.",
+    "Docking: daemon/mcp.py, daemon/tools_api.py."
+  ],
+  "catalogLoader": [
+    "catalog_loader.py",
+    "adapter seam · L5 · built",
+    "memrack_hermes/catalog_loader.py (81 Z.): registers the provider loader for the catalog proxy via _catalog_proxy.set_provider_loader(...) — the only place that knows Hermes provider loading.",
+    "Docking: memrack_hermes/catalog_loader.py."
+  ],
+  "telemetry": [
+    "telemetry + dashboard",
+    "observability · L0/L4 · built",
+    "memrack_core/kernel/telemetry.py (218 Z.): counter/gauge/timer registry in ltm.* / wm.* / kernel.* namespaces, deterministic snapshot(). The daemon dashboard reads ONLY this snapshot (+ status) — one numbers source for both memories and both modes.",
+    "Docking: kernel/telemetry.py; read by daemon/dashboard."
+  ],
+  "dashboard": [
+    "daemon · dashboard",
+    "observability · L4 · built",
+    "daemon/dashboard/ (394 Z.): read-only single-page overview + /api/overview (status, backends/cards, queue, telemetry snapshot). No write actions, no CDN, scrub_secrets keeps tokens out, loopback-only.",
+    "Docking: daemon/dashboard/__init__.py + index.html."
+  ],
+  "flowSearch": [
+    "explicit_search flow",
+    "LTM flow · L2 · built",
+    "memrack_core/flows/explicit_search.py (87 Z.): orchestrator over ltm.search_flow — build/validate SearchRequest, delegate, return the SearchAnswer dict. No own routing logic.",
+    "Docking: flows.explicit_search.run(rack, req, ...)."
+  ],
+  "flowRecall": [
+    "automatic_recall flow",
+    "WM flow · L2 · built",
+    "memrack_core/flows/automatic_recall.py (146 Z.): query prep via wm.recall (generation guard), search via injected search_fn with touch=False, hits published to the pinboard (wm.ops.publish).",
+    "Docking: flows.automatic_recall.run(rack, wm, query, ...)."
+  ],
+  "flowSelect": [
+    "context_selection flow",
+    "WM flow · L2 · built",
+    "memrack_core/flows/context_selection.py (61 Z.): wm.ops.snapshot() → wm.selection.select → tail block + selected/dropped. Request-only, history untouched.",
+    "Docking: flows.context_selection.run(wm, policy)."
+  ],
+  "flowMaint": [
+    "maintenance flow",
+    "WM flow · L2 · built",
+    "memrack_core/flows/maintenance.py (128 Z.): turn closed → decay tick (always) → refresh via fresh hits → optional ingest trigger (injected, errors isolated) → telemetry.",
+    "Docking: flows.maintenance.run(wm, ...)."
+  ],
+  "pinboard": [
+    "pinboard",
+    "WM · L1 · built",
+    "memrack_core/wm/pinboard.py (390 Z.): store-free board. Pins carry ref/backend/content/source/activation/relevance/turn/tokens; decay −1/turn; refresh only through fresh hits; eviction at threshold; scope = session/client; invalidate_targets(backend) for WriteCommitted events.",
+    "Docking: memrack_core/wm/pinboard.py."
+  ],
+  "wmRecall": [
+    "wm · recall",
+    "WM · L1 · built",
+    "memrack_core/wm/recall.py (310 Z.): query preparation (user text + active pins + context), tiered search over an injected search_fn, generation/session guard discards stale results. No LTM imports.",
+    "Docking: memrack_core/wm/recall.py."
+  ],
+  "wmSelect": [
+    "wm · selection",
+    "WM · L1 · built",
+    "memrack_core/wm/selection.py (203 Z.): deterministic selection — dedupe (hit_key), priority, token budget (estimate_tokens), hysteresis (default enter 4 / keep 1), stable order, dropped list with reasons. SelectionPolicy/SelectionResult are kernel contracts.",
+    "Docking: wm.selection.select(pins, policy) → SelectionResult."
+  ],
+  "wmOps": [
+    "wm · ops",
+    "WM · L1 · built",
+    "memrack_core/wm/ops.py (261 Z.): agent-neutral surface — observe / recall / publish / snapshot / advance_turn / reset; telemetry wm.*; thread-safe (lock); one instance per session.",
+    "Docking: memrack_core/wm/ops.py."
+  ],
+  "contracts": [
+    "contracts",
+    "kernel · L0 · built · shared",
+    "memrack_core/kernel/contracts.py (698 Z.): data forms shared by LTM+WM — ScopeKey, SearchRequest, Hit, Card (+get/pages/ingest), SearchAnswer, IngestJob, Pin/Hint/SelectionPolicy/SelectionResult; hit_key, union_modes, estimate_tokens, query_tokens. Golden wire: None as null, all fields present.",
+    "Docking: memrack_core/kernel/contracts.py."
+  ],
+  "cap": [
+    "rack · capabilities",
+    "LTM · L1 · built",
+    "memrack_core/ltm/rack.py (136 Z.) + cards.py + capabilities.py (186 Z.): rack membership + card-as-data; capabilities derived from callable(...) (search/write/get/pages/ingest); union_modes deterministic. Replaces hardcoded _SEARCH_MODES.",
+    "Docking: rack.py, cards.py, capabilities.py."
+  ],
+  "searchFlow": [
+    "search_flow",
+    "LTM · L1 · built",
+    "memrack_core/ltm/search_flow.py (371 Z.): explicit search — capability routing strictly from cards, parallel fan-out via executor, per-job error isolation, RRF, touch, cache_scope (T-056), honest errors + hint, rack_status.",
+    "Docking: memrack_core/ltm/search_flow.py."
+  ],
+  "executor": [
+    "executor",
+    "LTM · L1 · built",
+    "memrack_core/ltm/executor.py (150 Z.): fan_out on daemon threads with max_workers gate, total time budget, partial results, error isolation, deterministic job order; hanging jobs never block process exit.",
+    "Docking: memrack_core/ltm/executor.py."
+  ],
+  "backends": [
+    "backends",
+    "LTM · L1 · built",
+    "memrack_core/ltm/backends/: base_db.py (756 Z., stdlib floor: facts+pointers+FTS5, dedupe, mirror ownership), wiki.py (409 Z., index + get/put with rev/conflict), vec.py (1001 Z., chunking + sidecar header + sqlite-vec + add_source/status/remove), state_epi.py (262 Z., read-only state.db), _catalog_proxy.py (546 Z., mirror-not-rebuild catalog proxy).",
+    "Docking: memrack_core/ltm/backends/."
+  ],
+  "rrf": [
+    "rrf",
+    "LTM · L1 · built",
+    "memrack_core/ltm/rrf.py (138 Z.): RRF k=60, collapse per target (hit_key), deterministic tiebreak (score, ts, heat), rank parsing robust (non-numeric → fallback 99).",
+    "Docking: memrack_core/ltm/rrf.py."
+  ],
+  "writeFlow": [
+    "write flow",
+    "LTM · L1 · built",
+    "memrack_core/ltm/write.py (223 Z.): write_fact — target choice explicit > default_backend > base-db > first writeable; kind validation (curation→curated); callable(write) gate; emits WriteCommitted over the event seam.",
+    "Docking: memrack_core/ltm/write.py."
+  ],
+  "ingest": [
+    "ingest",
+    "LTM · L1 · built",
+    "memrack_core/ltm/ingest.py (823 Z.): ingest_jobs queue — enqueue, atomic claim (state recheck in the UPDATE), worker with checkpoints/resume, chunk-manifest fingerprint, unified stuck law (worker_live / STALE_RUNNING_S), replacement per source_ref.",
+    "Docking: memrack_core/ltm/ingest.py."
+  ],
+  "docking": [
+    "registry · docking · conformance",
+    "LTM · L1 · built",
+    "memrack_core/ltm/registry.py (242 Z.) + docking.py (1377 Z.) + conformance.py (450 Z.): discovery (builtins + docked manifests, disabled-=park, two-pass, orphan shim detection), docking machine (probe → draft card + shim → dock → drift → grace/retention), conformance checks (card-delivery law).",
+    "Docking: registry.py, docking.py, conformance.py."
+  ],
+  "cacheScope": [
+    "cache_scope",
+    "kernel · L1 · built",
+    "Cache-aside scope key: normalized query, effective mode set, chosen backend set, limit, rack_wide. Fixes T-056: an fts-seeded pin never answers a rack-wide request; serving slices to the caller's limit.",
+    "Docking: search_flow.cache_scope(req, chosen, effective, rack_wide)."
+  ],
+  "kernelLtm": [
+    "config · paths · log · events",
+    "kernel · L0 · built",
+    "memrack_core/kernel/: config.py (645 Z., one config truth per mode, sections ltm + wm, fail-closed, unknown lossless), paths.py (429 Z., 0700/0600, symlink-safe containment, atomic write), log.py (45 Z., no prints), events.py (284 Z., synchronous event seam with error isolation).",
+    "Docking: memrack_core/kernel/."
+  ],
+  "wmLink": [
+    "boundary: fresh hits → WM",
+    "LTM → WM · one-way",
+    "The one-way door: fresh hits may be offered to the working-memory pinboard. LTM never calls WM and has no dependency on it — switch WM off completely and the LTM still answers every search. WM reads LTM only through the search API (searchFlow).",
+    "Docking: optional consumer; WM modules live in the band above."
+  ]
+  };
 
-const $ = s => document.querySelector(s);
-const layout = $("#layout"), linksSvg = $("#links");
-let state = { scenario:0, step:0, running:false, timer:null, speed:1.4, selected:null, prevPrimary:null };
-
-function buildScenButtons(){
-  const seg = $("#scenSeg");
-  SCENARIOS.forEach((s,i)=>{
-    const b=document.createElement("button");
-    b.textContent=s.title; b.dataset.s=i;
-    if(i===0) b.classList.add("on");
-    b.addEventListener("click",()=>selectScenario(i));
-    seg.appendChild(b);
-  });
-}
-
-function hideToken(){ const t=$("#token"); if(t){ t.style.display="none"; } }
-
-function moveToken(prevId, curId, instant){
-  const tok=$("#token");
-  if(!tok) return;
-  const curEl=curId ? document.querySelector(`.mod[data-id="${curId}"]`) : null;
-  if(!curEl){ tok.style.display="none"; return; }
-  const wrap=document.querySelector(".diagram-wrap").getBoundingClientRect();
-  const r=curEl.getBoundingClientRect();
-  const x=r.left + r.width/2 - wrap.left - 7;
-  const y=r.top + r.height/2 - wrap.top - 7;
-  if(instant || !prevId){
-    tok.style.transition="none";
-    tok.style.display="block";
-    tok.style.left=x+"px"; tok.style.top=y+"px";
-    void tok.offsetWidth;
-    tok.style.transition="";
-  } else {
-    tok.style.display="block";
-    tok.style.left=x+"px"; tok.style.top=y+"px";
+  const $ = (id) => document.getElementById(id);
+  const state = { scenario: 0, running: false, paused: false, runId: 0, speed: 1.4 };
+  const els = {
+    wrap: $("wrap"), edges: $("edges"), token: $("token"), run: $("runBtn"),
+    reset: $("resetBtn"), speed: $("speed"), scenarioLine: $("scenarioLine"),
+    stepCount: $("stepCount"), log: $("log"), info: $("info"), seg: $("segScenario")
+  };
+  const nodeEl = (id) => document.getElementById(id);
+  function centerOf(el) {
+    const wrap = els.wrap.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return { x: r.left - wrap.left + r.width / 2, y: r.top - wrap.top + r.height / 2 };
   }
-  document.querySelectorAll(".mod.pulse").forEach(m=>m.classList.remove("pulse"));
-  document.querySelectorAll(".mod.active").forEach(m=>{ void m.offsetWidth; m.classList.add("pulse"); });
-}
+  function clearMarks() {
+    document.querySelectorAll(".node.active,.node.warned,.node.pulse").forEach(n => n.classList.remove("active", "warned", "pulse"));
+  }
+  function pulse(id) { const el = nodeEl(id); if (el) { el.classList.remove("pulse"); void el.offsetWidth; el.classList.add("pulse"); } }
+  function drawTrail(a, b, color) {
+    const p0 = centerOf(a), p1 = centerOf(b);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y, dist = Math.hypot(dx, dy);
+    const cx = (p0.x + p1.x) / 2, cy = Math.min(p0.y, p1.y) - Math.min(90, Math.max(18, dist * 0.18));
+    const ns = "http://www.w3.org/2000/svg";
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", `M ${p0.x} ${p0.y} Q ${cx} ${cy} ${p1.x} ${p1.y}`);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", color);
+    path.setAttribute("stroke-width", "2");
+    path.setAttribute("stroke-dasharray", "6 5");
+    path.setAttribute("opacity", "0");
+    els.edges.appendChild(path);
+    requestAnimationFrame(() => path.setAttribute("opacity", "0.55"));
+    setTimeout(() => path.setAttribute("opacity", "0.12"), 900);
+  }
+  function bezier(p0, c, p1, t) {
+    const mt = 1 - t;
+    return { x: mt * mt * p0.x + 2 * mt * t * c.x + t * t * p1.x,
+             y: mt * mt * p0.y + 2 * mt * t * c.y + t * t * p1.y };
+  }
+  const sleep = (ms) => new Promise(res => setTimeout(res, ms));
+  async function sleepPausable(ms, runId) {
+    let left = ms;
+    while (left > 0 && state.runId === runId) {
+      if (state.paused) { await sleep(60); continue; }
+      const slice = Math.min(60, left);
+      await sleep(slice / state.speed);
+      left -= slice;
+    }
+  }
+  async function animateToken(prevEl, curEl, runId, color) {
+    const token = els.token;
+    const p0 = centerOf(prevEl), p1 = centerOf(curEl);
+    const dx = p1.x - p0.x, dy = p1.y - p0.y, dist = Math.hypot(dx, dy);
+    const c = { x: (p0.x + p1.x) / 2, y: Math.min(p0.y, p1.y) - Math.min(90, Math.max(18, dist * 0.18)) };
+    const dur = Math.max(350, dist * 1.3) / state.speed;
+    token.style.display = "block";
+    token.style.background = color;
+    token.style.boxShadow = `0 0 14px ${color}`;
+    let elapsed = 0;
+    while (elapsed < dur && state.runId === runId) {
+      if (state.paused) { await sleep(50); continue; }
+      const step = 30;
+      await sleep(step / state.speed);
+      elapsed += step;
+      const t = Math.min(1, elapsed / dur);
+      const pt = bezier(p0, c, p1, t);
+      token.style.left = (pt.x - 7) + "px";
+      token.style.top = (pt.y - 7) + "px";
+    }
+    if (state.runId !== runId) return;
+    token.style.left = (p1.x - 7) + "px";
+    token.style.top = (p1.y - 7) + "px";
+    await sleepPausable(60, runId);
+    token.style.display = "none";
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+  function appendLog(tag, step, idx, total) {
+    const line = document.createElement("div");
+    line.className = "log-line" + (step.warn ? " warn" : "");
+    line.innerHTML = `<div class="step-head">${String(idx).padStart(2, "0")}/${total} <b>${escapeHtml(tag)}</b></div>${escapeHtml(step.text)}`;
+    els.log.appendChild(line);
+    els.log.scrollTop = els.log.scrollHeight;
+  }
+  function showInfo(id) {
+    const info = MODULE_INFO[id];
+    if (!info) { els.info.innerHTML = '<div class="info-empty">No info for this node.</div>'; return; }
+    els.info.innerHTML =
+      `<div class="info-head"><span>module</span><span class="info-meta">${escapeHtml(info[1])}</span></div>` +
+      `<div class="info-name">${escapeHtml(info[0])}</div>` +
+      `<div class="info-text">${info[2]}</div>` +
+      `<div class="info-meta" style="margin-top:8px">${escapeHtml(info[3])}</div>`;
+    document.querySelectorAll(".node.selected").forEach(n => n.classList.remove("selected"));
+    const el = nodeEl(id); if (el) el.classList.add("selected");
+  }
 
-function clearHighlights(){
-  document.querySelectorAll(".mod.active").forEach(m=>m.classList.remove("active"));
-  linksSvg.innerHTML="";
-}
+  async function run() {
+    if (state.running && !state.paused) { state.paused = true; els.run.textContent = "▶ Resume"; return; }
+    if (state.running && state.paused) { state.paused = false; els.run.textContent = "⏸ Pause"; return; }
+    const runId = ++state.runId;
+    state.running = true; state.paused = false;
+    els.run.textContent = "⏸ Pause";
+    clearMarks();
+    els.log.innerHTML = "";
+    els.edges.innerHTML = "";
+    els.token.style.display = "none";
+    const steps = STEPS[state.scenario];
+    els.scenarioLine.textContent = SCENARIOS[state.scenario];
+    let prevEl = null;
+    for (let i = 0; i < steps.length; i++) {
+      if (state.runId !== runId) break;
+      const step = steps[i];
+      const curEl = nodeEl(step.node);
+      if (!curEl) continue;
+      if (prevEl) {
+        const color = step.warn ? "#d29922" : (curEl.closest(".wm-band") ? "#c792ea" : "#4da3ff");
+        drawTrail(prevEl, curEl, color);
+        await animateToken(prevEl, curEl, runId, color);
+      }
+      if (state.runId !== runId) break;
+      document.querySelectorAll(".node.active").forEach(n => n.classList.remove("active"));
+      curEl.classList.add("active");
+      if (step.warn) curEl.classList.add("warned");
+      pulse(step.node);
+      els.stepCount.textContent = `Step ${i + 1} / ${steps.length}`;
+      appendLog(step.module || step.node, step, i + 1, steps.length);
+      showInfo(step.node);
+      prevEl = curEl;
+      await sleepPausable(i === steps.length - 1 ? 500 : 750, runId);
+    }
+    if (state.runId === runId) {
+      state.running = false; state.paused = false; els.run.textContent = "▶ Start";
+      els.token.style.display = "none";
+    }
+  }
 
-function centerOf(el){
-  const r=el.getBoundingClientRect(), w=layout.getBoundingClientRect();
-  return { x: r.left + r.width/2 - w.left, y: r.top + r.height/2 - w.top };
-}
+  function selectScenario(n) {
+    state.runId++;
+    state.running = false; state.paused = false;
+    state.scenario = n;
+    els.run.textContent = "▶ Start";
+    clearMarks(); els.log.innerHTML = ""; els.edges.innerHTML = "";
+    els.token.style.display = "none";
+    els.scenarioLine.textContent = SCENARIOS[n];
+    els.stepCount.textContent = `Step 0 / ${STEPS[n].length}`;
+    document.querySelectorAll("#segScenario button").forEach(b => b.classList.toggle("on", Number(b.dataset.s) === n));
+    const first = STEPS[n][0];
+    if (first) showInfo(first.node);
+  }
 
-function drawLinks(pairs){
-  linksSvg.innerHTML="";
-  const w=layout.scrollWidth, h=layout.scrollHeight;
-  linksSvg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-  linksSvg.setAttribute("width", w); linksSvg.setAttribute("height", h);
-  pairs.forEach(([a,b])=>{
-    const ea=document.querySelector(`.mod[data-id="${a}"]`), eb=document.querySelector(`.mod[data-id="${b}"]`);
-    if(!ea||!eb) return;
-    const p=centerOf(ea), q=centerOf(eb);
-    const line=document.createElementNS("http://www.w3.org/2000/svg","line");
-    line.setAttribute("x1",p.x); line.setAttribute("y1",p.y);
-    line.setAttribute("x2",q.x); line.setAttribute("y2",q.y);
-    linksSvg.appendChild(line);
-    const dot=document.createElementNS("http://www.w3.org/2000/svg","circle");
-    dot.setAttribute("cx",q.x); dot.setAttribute("cy",q.y); dot.setAttribute("r",2.6);
-    linksSvg.appendChild(dot);
+  els.seg.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-s]");
+    if (b) selectScenario(Number(b.dataset.s));
   });
-}
+  els.run.addEventListener("click", run);
+  els.reset.addEventListener("click", () => selectScenario(state.scenario));
+  els.speed.addEventListener("input", () => { state.speed = Number(els.speed.value) || 1.4; });
+  document.querySelectorAll(".node").forEach(n => n.addEventListener("click", () => showInfo(n.id)));
 
-function renderStep(){
-  const sc=SCENARIOS[state.scenario];
-  const st=sc.steps[state.step];
-  $("#scenarioLine").textContent=sc.line;
-  $("#stepCount").textContent=`Step ${state.step+1} / ${sc.steps.length}`;
-  $("#stepText").textContent=st.text;
-  clearHighlights();
-  (st.hot||[]).forEach(id=>{
-    const el=document.querySelector(`.mod[data-id="${id}"]`);
-    if(el) el.classList.add("active");
-  });
-  drawLinks(st.links||[]);
-  const primary=(st.hot||[])[0]||null;
-  moveToken(state.prevPrimary, primary, state.prevPrimary===null || state.prevPrimary===primary && state.step===0);
-  state.prevPrimary=primary;
-}
-
-function selectScenario(i){
-  stopPlay();
-  state.scenario=i; state.step=0; state.prevPrimary=null;
-  hideToken();
-  document.querySelectorAll("#scenSeg button").forEach(b=>b.classList.toggle("on", Number(b.dataset.s)===i));
-  renderStep();
-}
-
-function nextStep(){
-  const sc=SCENARIOS[state.scenario];
-  if(state.step < sc.steps.length-1){ state.step++; renderStep(); }
-  else stopPlay();
-}
-
-function startPlay(){
-  if(state.running) return;
-  state.running=true; $("#playBtn").textContent="⏸ Pause";
-  state.timer=setInterval(()=>{
-    const sc=SCENARIOS[state.scenario];
-    if(state.step < sc.steps.length-1){ state.step++; renderStep(); } else { stopPlay(); }
-  }, Math.round(1500/state.speed));
-}
-
-function stopPlay(){
-  state.running=false;
-  if(state.timer){ clearInterval(state.timer); state.timer=null; }
-  $("#playBtn").textContent="▶ Start";
-}
-
-function resetScenario(){
-  stopPlay(); state.step=0; state.prevPrimary=null;
-  clearHighlights(); hideToken();
-  const sc=SCENARIOS[state.scenario];
-  $("#scenarioLine").textContent=sc.line;
-  $("#stepCount").textContent=`Step 0 / ${sc.steps.length}`;
-  $("#stepText").textContent="Szenario wählen und ▶ Start drücken — oder ein Modul anklicken.";
-}
-
-function showModule(id){
-  const m=MODULES[id]; if(!m) return;
-  document.querySelectorAll(".mod.sel").forEach(x=>x.classList.remove("sel"));
-  const el=document.querySelector(`.mod[data-id="${id}"]`);
-  if(el) el.classList.add("sel");
-  $("#info").innerHTML=`
-    <h2>${m.name}</h2>
-    <div class="path">${m.path}</div>
-    <p>${m.desc}</p>
-    <div class="tags"><span class="tag">${m.lines} Zeilen</span><span class="tag">${m.layer}</span><span class="tag">Status: fertig</span></div>`;
-}
-
-document.addEventListener("click", e=>{
-  const mod=e.target.closest(".mod[data-id]");
-  if(mod){ showModule(mod.dataset.id); }
-});
-$("#playBtn").addEventListener("click", ()=> state.running ? stopPlay() : startPlay());
-$("#stepBtn").addEventListener("click", ()=>{ stopPlay(); nextStep(); });
-$("#resetBtn").addEventListener("click", resetScenario);
-$("#speed").addEventListener("input", e=>{ state.speed=parseFloat(e.target.value); if(state.running){ stopPlay(); startPlay(); } });
-window.addEventListener("resize", ()=>{ const st=SCENARIOS[state.scenario].steps[state.step]; drawLinks(st.links||[]); });
-
-buildScenButtons();
-resetScenario();
+  selectScenario(0);
+})();
 </script>
 </body>
 </html>
