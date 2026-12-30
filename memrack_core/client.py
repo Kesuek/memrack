@@ -807,9 +807,19 @@ class LocalMemoryClient(MemoryClient):
         )
 
     def wm(self, session_id: str = "") -> WmOps:
-        """The session's `WmOps` (one instance per session, created lazily)."""
+        """The session's `WmOps` (one instance per session, created lazily).
+
+        Fail-closed law: without an explicit session id there is no working
+        memory — an unattributed session must never share a pinboard bucket.
+        """
         self._require_ready()
-        key = str(session_id or "")
+        key = str(session_id or "").strip()
+        if not key:
+            raise ClientError(
+                "working memory needs an explicit session_id — no pinboard "
+                "without an unambiguous session assignment",
+                kind="session_required",
+            )
         with self._wm_lock:
             ops = self._wm.get(key)
             if ops is None:

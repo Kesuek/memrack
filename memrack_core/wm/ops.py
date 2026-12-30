@@ -81,6 +81,11 @@ class WmOps:
         search_fn: Callable[[str], Iterable[Any]] | None = None,
         vec_fn: Callable[[str], Iterable[Any]] | None = None,
     ) -> None:
+        if scope is not None and not scope.session:
+            raise ValueError(
+                "WmOps scope needs an explicit session — no working memory "
+                "without an unambiguous session assignment"
+            )
         self._lock = threading.RLock()
         self._config = config
         self._pinboard = Pinboard.from_config(config, scope=scope)

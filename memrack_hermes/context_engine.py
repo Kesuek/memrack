@@ -385,8 +385,10 @@ class _EngineCore:
         incoming_message: dict[str, Any] | None = None,
         budget_tokens: int = 0,
     ) -> list[dict[str, Any]] | None:
+        wm = self._store.wm(self._session_id)
+        if wm is None:
+            return None
         try:
-            wm = self._store.wm(self._session_id)
             result = context_selection_flow.run(wm, self._policy(budget_tokens))
         except Exception as exc:
             _LOG.warning(
@@ -424,8 +426,10 @@ class _EngineCore:
                 self.update_from_response(usage)
             except Exception:
                 pass
+        wm = self._store.wm(self._session_id)
+        if wm is None:
+            return None
         try:
-            wm = self._store.wm(self._session_id)
             maintenance_flow.run(wm, turn_result=None, ingest_fn=self._ingest_fn)
         except Exception as exc:
             _LOG.warning(
@@ -488,9 +492,12 @@ class _EngineCore:
             client = self._client
         out["mode"] = str(getattr(client, "mode", "") or "")
         try:
-            out["wm_pins"] = self._store.wm(self._session_id).pinboard.size
+            wm = self._store.wm(self._session_id)
+            out["wm_pins"] = wm.pinboard.size if wm is not None else 0
+            out["wm_enabled"] = wm is not None
         except Exception:
             out["wm_pins"] = 0
+            out["wm_enabled"] = False
         return out
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:

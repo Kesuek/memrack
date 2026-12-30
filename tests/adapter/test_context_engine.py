@@ -489,3 +489,15 @@ def test_engine_tools_are_not_a_second_tool_surface():
     assert engine.get_tool_schemas() == []
     answer = json.loads(engine.handle_tool_call("memrack_search", {"query": "x"}))
     assert "error" in answer
+
+
+def test_engine_without_session_has_no_working_memory():
+    engine = _engine(session="s1")
+    engine.on_session_start("")  # keep the current session (fallback) — then force empty
+    engine._session_id = ""
+    messages = [{"role": "user", "content": "what about the relay?"}]
+    assert engine.select_context(messages) is None
+    engine.on_turn_complete(messages)  # degrades, never raises
+    stats = engine.stats() if hasattr(engine, "stats") else None
+    if stats is not None:
+        assert stats.get("wm_enabled") is False and stats.get("wm_pins") == 0

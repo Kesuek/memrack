@@ -331,3 +331,8 @@ def test_wm_package_export_surface():
     assert wm.__all__ == ["pinboard", "recall", "selection", "ops"]
     for name in wm.__all__:
         assert getattr(wm, name) is not None
+
+
+def test_wm_ops_rejects_a_scope_without_session():
+    with pytest.raises(ValueError):
+        WmOps(scope=ScopeKey(session=""))

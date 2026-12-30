@@ -918,3 +918,35 @@ def test_resolve_invalid_daemon_port_is_degraded_without_url(tmp_path):
     # never a quiet fallback to embedded
     config = {"daemon": {"enabled": True, "port": "not-a-port"}}
     assert resolve(tmp_path, config) == ("degraded", None)
+
+
+def test_local_client_wm_requires_an_explicit_session(tmp_path):
+    from memrack_core.client import ClientError, LocalMemoryClient
+
+    client = LocalMemoryClient().initialize(tmp_path, {})
+    try:
+        with pytest.raises(ClientError) as excinfo:
+            client.wm("")
+        assert getattr(excinfo.value, "kind", None) == "session_required"
+        with pytest.raises(ClientError):
+            client.wm("   ")
+        # the session-bound flows fail the same way instead of sharing a bucket
+        with pytest.raises(ClientError):
+            client.select_context(session_id="")
+    finally:
+        client.close()
+
+
+def test_local_client_session_pinboards_are_isolated(tmp_path):
+    from memrack_core.client import LocalMemoryClient
+
+    client = LocalMemoryClient().initialize(tmp_path, {})
+    try:
+        first = client.wm("s-1")
+        second = client.wm("s-2")
+        assert first is not second
+        assert first.pinboard.scope.session == "s-1"
+        assert second.pinboard.scope.session == "s-2"
+        assert first.pinboard.size == 0 and second.pinboard.size == 0
+    finally:
+        client.close()

@@ -674,3 +674,36 @@ def test_provider_live_roundtrip_over_the_embedded_client(monkeypatch, tmp_path)
         assert "base-db" in block
     finally:
         p.shutdown()
+
+
+# ── fail-closed: no session id ⇒ no pinboard ─────────────────────────────────
+
+def test_session_store_has_no_shared_empty_bucket():
+    store = SessionWmStore()
+    assert store.wm("") is None
+    assert store.wm("   ") is None
+    assert store.sessions == []
+
+
+def test_provider_without_session_id_has_no_working_memory():
+    p = _provider(client=FakeClient(search_results=[hit()]), session="")
+    assert p._store.wm("") is None
+    assert p.prefetch("relay") == ""
+    record = p.recall_status()
+    assert record is not None and "no session id" in (record.get("error") or "")
+    assert p.sync_turn("user text", "assistant text") is None
+    assert p.on_pre_compress([]) == ""
+    p.on_turn_start(1, "hello")       # degrades, never raises
+    p.on_delegation("task", "result")  # degrades, never raises
+    block = p.system_prompt_block()
+    assert "no session id" in block or "working memory: off" in block
+    assert p._store.sessions == []
+
+
+def test_session_switch_to_empty_session_drops_working_memory():
+    p = _provider(FakeClient(search_results=[hit()]))
+    p.prefetch("relay", session_id="s1")
+    assert p._store.wm("s1") is not None
+    p.on_session_switch("")
+    assert p._store.wm("") is None
+    assert p.prefetch("relay") == ""

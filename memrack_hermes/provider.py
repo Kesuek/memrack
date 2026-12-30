@@ -365,13 +365,19 @@ class SessionWmStore:
         with self._lock:
             self._config = config
 
-    def wm(self, session_id: str = "") -> WmOps:
-        key = str(session_id or "")
+    def wm(self, session_id: str = "") -> WmOps | None:
+        """The session's `WmOps`; `None` when the session id is missing.
+
+        Fail-closed law (Ronny): no unambiguous session assignment ⇒ no
+        pinboard. There is no shared empty-session bucket.
+        """
+        key = str(session_id or "").strip()
+        if not key:
+            return None
         with self._lock:
             ops = self._ops.get(key)
             if ops is None:
-                scope = ScopeKey(session=key) if key else None
-                ops = WmOps(self._config, scope=scope)
+                ops = WmOps(self._config, scope=ScopeKey(session=key))
                 self._ops[key] = ops
             return ops
 
@@ -541,7 +547,7 @@ class _ProviderCore:
     def _session(self, session_id: Any = "") -> str:
         return str(session_id or self._session_id or "")
 
-    def _wm(self, session_id: Any = "") -> WmOps:
+    def _wm(self, session_id: Any = "") -> WmOps | None:
         return self._store.wm(self._session(session_id))
 
     def _policy(self) -> SelectionPolicy:
@@ -637,10 +643,18 @@ class _ProviderCore:
             )
             return ""
         limit = self._recall_limit()
+        wm = self._store.wm(sid)
+        if wm is None:
+            self._record_recall(
+                sid,
+                query=text,
+                error="no session id — working memory needs an unambiguous session",
+            )
+            return ""
         try:
             out = automatic_recall_flow.run(
                 None,
-                self._store.wm(sid),
+                wm,
                 text,
                 limit=limit,
                 policy=self._policy(),
@@ -685,8 +699,10 @@ class _ProviderCore:
         if not (user_content or assistant_content):
             return None
         sid = self._session(session_id)
+        wm = self._store.wm(sid)
+        if wm is None:
+            return None
         try:
-            wm = self._store.wm(sid)
             wm.observe(str(user_content or ""))
             return maintenance_flow.run(wm, turn_result=None, ingest_fn=None)
         except Exception as exc:
@@ -697,8 +713,10 @@ class _ProviderCore:
         self, turn_number: int, message: str, **kwargs: Any
     ) -> None:
         sid = self._session(kwargs.get("session_id") or "")
+        wm = self._store.wm(sid)
+        if wm is None:
+            return None
         try:
-            wm = self._store.wm(sid)
             try:
                 turn = int(turn_number) if turn_number is not None else None
             except (TypeError, ValueError):
@@ -742,8 +760,11 @@ class _ProviderCore:
         return None
 
     def on_pre_compress(self, messages: Any = None, **kwargs: Any) -> str:
+        wm = self._wm()
+        if wm is None:
+            return ""
         try:
-            result = context_selection_flow.run(self._wm(), self._policy())
+            result = context_selection_flow.run(wm, self._policy())
         except Exception as exc:
             _LOG.warning(
                 "memrack on_pre_compress failed: %s: %s", type(exc).__name__, exc
@@ -752,8 +773,11 @@ class _ProviderCore:
         return str(result.get("tail_block") or "")
 
     def on_delegation(self, task: Any = None, result: Any = None, **kwargs: Any) -> None:
+        wm = self._wm()
+        if wm is None:
+            return None
         try:
-            maintenance_flow.run(self._wm(), turn_result=None, ingest_fn=None)
+            maintenance_flow.run(wm, turn_result=None, ingest_fn=None)
         except Exception as exc:
             _LOG.warning(
                 "memrack on_delegation failed: %s: %s", type(exc).__name__, exc
@@ -918,11 +942,18 @@ class _ProviderCore:
                     "- … +%d more backends — memrack_status" % (len(names) - 8)
                 )
         try:
-            pins = self._store.wm(self._session_id).pinboard.size
-            lines.append(
-                "memrack working memory: %d active pin(s); per-turn recall arrives "
-                "through prefetch." % pins
-            )
+            wm = self._store.wm(self._session_id)
+            if wm is None:
+                lines.append(
+                    "memrack working memory: off — no session id, no pinboard "
+                    "(fail-closed)."
+                )
+            else:
+                pins = wm.pinboard.size
+                lines.append(
+                    "memrack working memory: %d active pin(s); per-turn recall arrives "
+                    "through prefetch." % pins
+                )
         except Exception:
             pass
         return "\n".join(lines)
