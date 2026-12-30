@@ -30,7 +30,7 @@ Verwandte Dokumente: `docs/flow.html` (Abläufe), `~/.hermes/projects/memrack/re
 | Layer | Pakete | Darf importieren | Import-Verbote (per Test erzwungen) |
 |---|---|---|---|
 | **L0** | `memrack_core/kernel/` | stdlib | nichts aus höheren Schichten; kein Hermes/Legacy; Dritt-Deps nur lazy |
-| **L1** | `memrack_core/ltm/` (+ `ltm/backends/`) | L0, L1 | kein `wm`, kein `flows`, kein `client`, kein `tools` (Ausnahme: `_catalog_proxy` → `tools.namechain/mirror`, §6), kein Hermes |
+| **L1** | `memrack_core/ltm/` (+ `ltm/backends/`) | L0, L1 | kein `wm`, kein `flows`, kein `client`, kein `tools` (Ausnahmen: `_catalog_proxy` → `tools.namechain/mirror`, `docking` → `tools.namechain`, §6 #1/#2), kein Hermes |
 | **L2** | `memrack_core/wm/` | L0 | **kein `ltm`, kein `flows`, kein `client`** — Suche nur über injizierte Callables (`search_fn`, `run_job`) |
 | **L3** | `memrack_core/flows/` | L0, L1, L2 | kein `tools`, kein `client`, kein Hermes |
 | **L4** | `client.py`, `memrack_core/tools/` | L0–L3 (+ sich selbst) | kein Hermes |
@@ -178,7 +178,7 @@ wohin geschrieben wird (embedded: eigenes Rack-vec; Daemon: `POST /v1/ingest`; d
 | # | Abweichung | Ort | Status |
 |---|---|---|---|
 | 1 | `ltm/backends/_catalog_proxy.py` (L1) importiert `tools.mirror` + `tools.namechain` (L4) — Aufwärts-Import; geduldet nur als schmale Bibliotheksnutzung, langfristig gehören Namechain/Mirror-Map in eine gemeinsame untere Schicht. | `_catalog_proxy.py:44-45` | dokumentiert, **offen** |
-| 2 | `ltm/docking.py` enthält weiterhin private Duplikate `_mirror_tool_name/_mirror_tool_names/_ensure_unique` neben `tools/namechain.py` (zwei Implementierungen derselben Kette). | `docking.py:254-291` | dokumentiert, **offen** |
+| 2 | `ltm/docking.py` (L1) importiert `tools.namechain` (L4) — Aufwärts-Import wie #1; seine privaten Namens-Helfer (`_tool_name_of`, `_mirror_tool_name`, `_mirror_tool_names`, `_ensure_unique`) delegieren an die eine Kette in `tools/namechain.py` (keine zweite Implementierung mehr). Langfristig gehört die Namenskette in eine gemeinsame untere Schicht (siehe #1). | `docking.py:35-36,246-266` | dokumentiert, **offen** |
 | 3 | `flows/automatic_recall.run` wertet `_default_search(rack, limit)` eager aus, auch wenn `search_fn` injiziert ist → mit `rack=None` + `search_fn` `TypeError`. | `flows/automatic_recall.py` | **offen** |
 | 4 | `_handle_dock` / `_handle_card_review` / `_handle_import` arbeiten direkt auf dem lokalen Hostprofil (`hermes_home`) statt über den Client — **beabsichtigt** (lokale Profil-/Card-Operationen, kein Store). Präzisierung nach Audit: `_handle_dock` und `_handle_card_review` nehmen den Client nicht einmal entgegen und sind darum unter `DaemonMemoryClient`/`DegradedMemoryClient` identisch (kein `client.rack`, kein HTTP/Store; Tests in `tests/core/tools/test_registry.py`); `_handle_import` liest die lokalen `MEMORY.md`/`USER.md` und schreibt die Einträge über `client.write` (Store-Eigentümer). | `tools/registry.py` | beabsichtigt |
 
