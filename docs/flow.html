@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memrack · rewrite flows — WM above LTM, Adapter &amp; Daemon</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2430; --line:#2a3441;
+    --text:#e6edf3; --dim:#98a6b8; --acc:#4da3ff; --acc2:#7ee0b8; --wm:#c792ea;
+    --ok:#2f9e5f; --warn:#d29922; --err:#f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; }
+  body { background:radial-gradient(1200px 600px at 15% -10%, #162131 0%, var(--bg) 55%) fixed;
+         color:var(--text); font:14px/1.45 var(--sans); display:flex; flex-direction:column; }
+  header { padding:12px 18px 10px; border-bottom:1px solid var(--line);
+           background:linear-gradient(180deg, rgba(22,27,34,.95), rgba(13,17,23,.9)); }
+  .title-row { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; letter-spacing:.2px; }
+  h1 span { color:var(--acc); font-family:var(--mono); font-size:12px; }
+  .subtitle { color:var(--dim); font-size:12px; }
+  .legend { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin-top:6px; font-size:11px; color:var(--dim); }
+  .legend .sw { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
+  .legend .sw.done { background:var(--ok); }
+  .legend .sw.wm { background:var(--wm); }
+  .legend .sw.ad { background:var(--acc); }
+  .controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:9px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:var(--panel); flex-wrap:wrap; }
+  .seg button { appearance:none; border:0; background:transparent; color:var(--dim); padding:6px 9px; font:11.5px var(--mono); cursor:pointer; border-right:1px solid var(--line); }
+  .seg button:last-child { border-right:0; }
+  .seg button.on { background:rgba(77,163,255,.16); color:var(--text); }
+  .actions { display:flex; align-items:center; gap:8px; margin-left:auto; }
+  button.primary, button.ghost { font:600 12.5px var(--sans); border-radius:8px; cursor:pointer; padding:6px 12px; }
+  button.primary { background:var(--acc); color:#04121f; border:1px solid var(--acc); }
+  button.ghost { background:var(--panel); color:var(--text); border:1px solid var(--line); }
+  .speed { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--dim); }
+  input[type=range] { width:80px; accent-color:var(--acc); }
+
+  main { flex:1; display:flex; min-height:0; }
+  .stage { flex:1; min-width:0; overflow:auto; padding:12px 16px 20px; }
+  .scenario-line { font-size:12px; color:var(--dim); margin-bottom:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .scenario-line code { font-family:var(--mono); color:var(--text); background:var(--panel); padding:2px 7px; border-radius:5px; border:1px solid var(--line); }
+  .step-text { font-size:12.5px; color:var(--text); min-height:34px; padding:7px 10px; margin-bottom:10px; border:1px solid var(--line); border-radius:8px; background:rgba(22,27,34,.6); }
+
+  .diagram-wrap { position:relative; min-width:1120px; }
+  .layout { display:grid; grid-template-columns: 1.15fr 1.5fr .95fr; gap:10px; align-items:start; }
+  .col { display:flex; flex-direction:column; gap:10px; }
+  .layer { border:1px solid var(--line); border-radius:10px; padding:8px 9px 9px; background:rgba(22,27,34,.55); }
+  .layer > .ltag { font:600 10px var(--mono); letter-spacing:.7px; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }
+  .ltag b { color:var(--acc); }
+  .mods { display:flex; flex-wrap:wrap; gap:6px; }
+  .mod { border:1px solid var(--line); border-radius:8px; padding:5px 7px 5px; background:var(--panel); min-width:96px; cursor:pointer; transition:background .15s, border-color .15s, box-shadow .15s; position:relative; }
+  .mod:hover { border-color:#4a5d73; }
+  .mod .n { font:600 11.5px var(--mono); display:flex; align-items:center; gap:5px; }
+  .mod .n::before { content:""; width:7px; height:7px; border-radius:2px; background:var(--ok); flex:none; }
+  .mod.wm .n::before { background:var(--wm); }
+  .mod.ad .n::before { background:var(--acc); }
+  .mod .f { font-size:10px; color:var(--dim); margin-top:1px; }
+  .mod.active { border-color:var(--acc); background:rgba(77,163,255,.16); box-shadow:0 0 0 1px rgba(77,163,255,.35), 0 0 18px rgba(77,163,255,.18); }
+  .mod.active .n::before { background:var(--acc); }
+  .mod.sel { outline:1px solid var(--acc2); outline-offset:1px; }
+  svg#links { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:3; overflow:visible; }
+  svg#links line { stroke:var(--acc); stroke-width:1.6; stroke-dasharray:5 4; animation:dash 1s linear infinite; opacity:.9; }
+  svg#links circle { fill:var(--acc); }
+  @keyframes dash { to { stroke-dashoffset:-9; } }
+
+  aside.info { width:310px; flex:none; border-left:1px solid var(--line); background:rgba(22,27,34,.75); padding:12px 14px; overflow:auto; }
+  aside.info h2 { font:600 13px var(--mono); margin:0 0 4px; color:var(--acc2); }
+  aside.info .path { font:11px var(--mono); color:var(--dim); word-break:break-all; margin-bottom:8px; }
+  aside.info p { font-size:12.5px; margin:6px 0; color:var(--text); }
+  aside.info .tags { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  aside.info .tag { font:10px var(--mono); padding:2px 6px; border:1px solid var(--line); border-radius:5px; color:var(--dim); }
+  aside.info .empty { color:var(--dim); font-size:12px; }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; font:11px var(--mono); color:var(--dim); margin-top:7px; }
+  .stats b { color:var(--text); font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-row">
+    <h1>memrack <span>// rewrite flows · WM above LTM · Adapter &amp; Daemon · Client-Modus</span></h1>
+    <span class="subtitle">Alle Module gebaut (L0–L8 + WM · Flows · Client · Tools · Adapter · Daemon) — Stand 2026-12-28</span>
+  </div>
+  <div class="legend">
+    <span><span class="sw done"></span>Modul fertig</span>
+    <span><span class="sw wm"></span>Arbeitsgedächtnis (WM)</span>
+    <span><span class="sw ad"></span>Adapter / Daemon / Client</span>
+    <span>Klick auf ein Modul → Details rechts</span>
+  </div>
+  <div class="stats">
+    <span><b>43</b> Module · <b>17.9k</b> Zeilen</span>
+    <span>tests/core <b>1122 passed</b></span>
+    <span>Vollsuite <b>1818 passed</b> + Alt-Baseline</span>
+    <span><a href="module-schema.html" style="color:var(--acc)">Modul-Schema</a></span>
+  </div>
+  <div class="controls">
+    <div class="seg" id="scenSeg"></div>
+    <div class="actions">
+      <button class="primary" id="playBtn">▶ Start</button>
+      <button class="ghost" id="stepBtn">Schritt ›</button>
+      <button class="ghost" id="resetBtn">⟲ Reset</button>
+      <span class="speed">Tempo <input type="range" id="speed" min="0.5" max="3" step="0.25" value="1.4"></span>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="stage">
+    <div class="scenario-line"><span id="scenarioLine"></span><code id="stepCount">Step 0 / 0</code></div>
+    <div class="step-text" id="stepText">Szenario wählen und ▶ Start drücken — oder ein Modul anklicken.</div>
+    <div class="diagram-wrap">
+      <svg id="links"></svg>
+      <div class="layout" id="layout">
+
+        <div class="col">
+          <div class="layer">
+            <div class="ltag"><b>Hermes-Adapter</b> · nur hier Hermes-Imports</div>
+            <div class="mods">
+              <div class="mod ad" data-id="provider"><div class="n">provider.py</div><div class="f">1020 Z.</div></div>
+              <div class="mod ad" data-id="ctx_engine"><div class="n">context_engine.py</div><div class="f">539 Z.</div></div>
+              <div class="mod ad" data-id="catalog_loader"><div class="n">catalog_loader.py</div><div class="f">81 Z.</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="ltag"><b>Tools</b> · eine Registry, eine Namenskette</div>
+            <div class="mods">
+              <div class="mod" data-id="tools_reg"><div class="n">registry.py</div><div class="f">854 Z.</div></div>
+              <div class="mod" data-id="tools_nc"><div class="n">namechain.py</div><div class="f">151 Z.</div></div>
+              <div class="mod" data-id="tools_mir"><div class="n">mirror.py</div><div class="f">238 Z.</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="col">
+          <div class="layer">
+            <div class="ltag"><b>Daemon</b> · eigener Prozess · REST/OpenAPI · MCP · Dashboard</div>
+            <div class="mods">
+              <div class="mod ad" data-id="daemon_app"><div class="n">app.py</div><div class="f">1174 Z. · /v1/* · /health</div></div>
+              <div class="mod ad" data-id="daemon_auth"><div class="n">auth.py</div><div class="f">176 Z. · Token 0600</div></div>
+              <div class="mod ad" data-id="daemon_jobs"><div class="n">jobs.py</div><div class="f">256 Z. · Ingest-Worker</div></div>
+              <div class="mod ad" data-id="daemon_mcp"><div class="n">mcp.py</div><div class="f">411 Z. · tools/list·call</div></div>
+              <div class="mod ad" data-id="daemon_dash"><div class="n">dashboard/</div><div class="f">394 Z. · liest snapshot()</div></div>
+              <div class="mod ad" data-id="daemon_tools"><div class="n">tools_api.py</div><div class="f">153 Z. · /v1/tools</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="ltag"><b>Client</b> · die Transportgrenze</div>
+            <div class="mods">
+              <div class="mod ad" data-id="client"><div class="n">client.py</div><div class="f">901 Z. · resolve() · Local/Daemon/degraded</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="ltag"><b>Flows</b> · reine Orchestratoren</div>
+            <div class="mods">
+              <div class="mod" data-id="flows_explicit"><div class="n">explicit_search.py</div><div class="f">87 Z.</div></div>
+              <div class="mod" data-id="flows_recall"><div class="n">automatic_recall.py</div><div class="f">146 Z.</div></div>
+              <div class="mod" data-id="flows_ctx"><div class="n">context_selection.py</div><div class="f">61 Z.</div></div>
+              <div class="mod" data-id="flows_maint"><div class="n">maintenance.py</div><div class="f">128 Z.</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="col">
+          <div class="layer">
+            <div class="ltag"><b>WM</b> · Arbeitsgedächtnis · store-free</div>
+            <div class="mods">
+              <div class="mod wm" data-id="wm_pin"><div class="n">pinboard.py</div><div class="f">390 Z.</div></div>
+              <div class="mod wm" data-id="wm_recall"><div class="n">recall.py</div><div class="f">310 Z.</div></div>
+              <div class="mod wm" data-id="wm_sel"><div class="n">selection.py</div><div class="f">203 Z.</div></div>
+              <div class="mod wm" data-id="wm_ops"><div class="n">ops.py</div><div class="f">261 Z.</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="ltag"><b>LTM-Steuerung</b> · rack · search · write · ingest</div>
+            <div class="mods">
+              <div class="mod" data-id="rack"><div class="n">rack.py</div><div class="f">136 Z.</div></div>
+              <div class="mod" data-id="search_flow"><div class="n">search_flow.py</div><div class="f">371 Z.</div></div>
+              <div class="mod" data-id="executor"><div class="n">executor.py</div><div class="f">150 Z.</div></div>
+              <div class="mod" data-id="rrf"><div class="n">rrf.py</div><div class="f">138 Z.</div></div>
+              <div class="mod" data-id="write"><div class="n">write.py</div><div class="f">223 Z.</div></div>
+              <div class="mod" data-id="ingest"><div class="n">ingest.py</div><div class="f">823 Z.</div></div>
+              <div class="mod" data-id="cards"><div class="n">cards · capabilities</div><div class="f">186 Z.</div></div>
+              <div class="mod" data-id="docking"><div class="n">registry · docking · conformance</div><div class="f">2069 Z.</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="ltag"><b>Backends</b> · 4 built-ins + catalog proxy</div>
+            <div class="mods">
+              <div class="mod" data-id="base_db"><div class="n">base_db.py</div><div class="f">756 Z. · Floor</div></div>
+              <div class="mod" data-id="wiki"><div class="n">wiki.py</div><div class="f">409 Z. · get/put</div></div>
+              <div class="mod" data-id="vec"><div class="n">vec.py</div><div class="f">1001 Z. · add_source</div></div>
+              <div class="mod" data-id="state_epi"><div class="n">state_epi.py</div><div class="f">262 Z. · read-only</div></div>
+              <div class="mod" data-id="cat_proxy"><div class="n">_catalog_proxy.py</div><div class="f">546 Z. · mirror</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="layer" style="margin-top:10px">
+        <div class="ltag"><b>Kernel</b> · geteilt LTM + WM · stdlib-only</div>
+        <div class="mods">
+          <div class="mod" data-id="contracts"><div class="n">contracts.py</div><div class="f">698 Z. · ScopeKey · SearchRequest · Hit · Card · SearchAnswer · Pin/Hint/SelectionPolicy/SelectionResult</div></div>
+          <div class="mod" data-id="paths"><div class="n">paths.py</div><div class="f">429 Z.</div></div>
+          <div class="mod" data-id="config"><div class="n">config.py</div><div class="f">645 Z. · ltm + wm</div></div>
+          <div class="mod" data-id="log"><div class="n">log.py</div><div class="f">45 Z.</div></div>
+          <div class="mod" data-id="events"><div class="n">events.py</div><div class="f">284 Z.</div></div>
+          <div class="mod" data-id="telemetry"><div class="n">telemetry.py</div><div class="f">218 Z. · snapshot()</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <aside class="info" id="info">
+    <div class="empty">Modul anklicken für Details (Datei, Zeilen, Aufgabe).<br><br>Szenario wählen und ▶ Start drücken, um den Fluss Schritt für Schritt zu sehen.</div>
+  </aside>
+</main>
+
+<script>
+const MODULES = {
+  provider: {name:"provider.py", path:"memrack_hermes/provider.py", lines:1020, layer:"Hermes-Adapter", desc:"MemoryProvider-Bridge: Hooks (prefetch, sync_turn, on_memory_write, get_tool_schemas/handle_tool_call, …) → client.py. Mode-agnostisch: funktioniert mit embedded- und Daemon-Client identisch."},
+  ctx_engine: {name:"context_engine.py", path:"memrack_hermes/context_engine.py", lines:539, layer:"Hermes-Adapter", desc:"ContextEngine Form A: select_context = WM-Selektion/Tail-Block (flows.context_selection), on_turn_complete = observe/ingest (flows.maintenance), compress delegiert an das Built-in, clone_for_agent teilt den Client."},
+  catalog_loader: {name:"catalog_loader.py", path:"memrack_hermes/catalog_loader.py", lines:81, layer:"Hermes-Adapter", desc:"Registriert den Provider-Loader für den Catalog-Proxy (_catalog_proxy.set_provider_loader): die einzige Stelle, die Hermes-Provider-Loading kennt."},
+  daemon_app: {name:"app.py", path:"daemon/app.py", lines:1174, layer:"Daemon", desc:"REST v1 (/health ohne Auth; /v1/search, /v1/write, /v1/get, /v1/status, /v1/ingest, /v1/jobs/<id>) + OpenAPI. Dispatch-Gate-Order: Loopback → Route → Bearer-Auth → Größe → JSON → Handler. ScopeKey je Operation."},
+  daemon_auth: {name:"auth.py", path:"daemon/auth.py", lines:176, layer:"Daemon", desc:"Token-Lebenszyklus: erzeugen/reuse, Datei 0600, Bearer-Check via hmac.compare_digest, Loopback-only, Token nie im Log."},
+  daemon_jobs: {name:"jobs.py", path:"daemon/jobs.py", lines:256, layer:"Daemon", desc:"Ingest-Worker im Daemon (einziger Store-Eigentümer im Daemon-Modus): Lifecycle start/stop, Loop über ltm/ingest.py, Recovery."},
+  daemon_mcp: {name:"mcp.py", path:"daemon/mcp.py", lines:411, layer:"Daemon", desc:"MCP-Adapter (JSON-RPC): initialize, tools/list, tools/call — dieselbe Registry und Namenskette wie REST/Hermes."},
+  daemon_dash: {name:"dashboard/", path:"daemon/dashboard/__init__.py + index.html", lines:394, layer:"Daemon", desc:"Read-only-Web-UI + /api/overview: Status, Backends/Cards, Queue, Telemetrie-Chips. Einzige Zahlenquelle: kernel.telemetry.snapshot(); scrub_secrets gegen Leaks."},
+  daemon_tools: {name:"tools_api.py", path:"daemon/tools_api.py", lines:153, layer:"Daemon", desc:"GET /v1/tools — ToolSpecs (8 Built-ins + gespiegelte Provider-Tools) als JSON."},
+  client: {name:"client.py", path:"memrack_core/client.py", lines:901, layer:"Client", desc:"Transportgrenze: MemoryClient-Vertrag, LocalMemoryClient (in-process, Store-Eigentümer + Ingest-Worker), DaemonMemoryClient (HTTP), resolve(home, config) = die eine Mode-Auflösung (Loopback GET /health → (\"daemon\", url); konfiguriert+unerreichbar → degraded; sonst embedded)."},
+  flows_explicit: {name:"explicit_search.py", path:"memrack_core/flows/explicit_search.py", lines:87, layer:"Flows", desc:"Orchestrator für Tool-Suche: delegiert an ltm.search_flow (Answer-as-dict, touch-Steuerung), keine eigene Routing-Logik."},
+  flows_recall: {name:"automatic_recall.py", path:"memrack_core/flows/automatic_recall.py", lines:146, layer:"Flows", desc:"Automatischer Recall: Query-Aufbereitung über wm.recall (Generation-Guard), Suche mit touch=False, Treffer → wm.ops.publish auf die Pinnwand."},
+  flows_ctx: {name:"context_selection.py", path:"memrack_core/flows/context_selection.py", lines:61, layer:"Flows", desc:"Snapshot → wm.selection.select → Tail-Block + selected/dropped (Request-only, Historie unverändert)."},
+  flows_maint: {name:"maintenance.py", path:"memrack_core/flows/maintenance.py", lines:128, layer:"Flows", desc:"Turn-Ende: Decay-Tick (immer) → Refresh durch frische Treffer → optional Ingest-Trigger → Telemetrie. Fehler isoliert."},
+  wm_pin: {name:"pinboard.py", path:"memrack_core/wm/pinboard.py", lines:390, layer:"WM", desc:"Pinnwand (store-free): Pins mit ref/backend/content/source/activation/relevance/turn/tokens; Decay −1/Turn; Refresh nur durch frische Treffer; Eviction bei Schwelle; Scope Session/Client; invalidate_targets für Events."},
+  wm_recall: {name:"recall.py", path:"memrack_core/wm/recall.py", lines:310, layer:"WM", desc:"Automatischer Recall: Query-Aufbereitung (User-Text + Pins + Kontext), gestufte Suche über injizierte search_fn, Generation-/Session-Guard verwirft verspätete Ergebnisse."},
+  wm_sel: {name:"selection.py", path:"memrack_core/wm/selection.py", lines:203, layer:"WM", desc:"select(pins, policy) → SelectionResult: Dedupe (hit_key), Priorität, Tokenbudget (estimate_tokens), Hysterese (Default 4/1), stabile Ordnung, dropped mit Gründen."},
+  wm_ops: {name:"ops.py", path:"memrack_core/wm/ops.py", lines:261, layer:"WM", desc:"Agentenneutrale Fläche: observe / recall / publish / snapshot / advance_turn / reset; Telemetrie wm.*; thread-safe."},
+  rack: {name:"rack.py", path:"memrack_core/ltm/rack.py", lines:136, layer:"LTM-Steuerung", desc:"Rack: Backends-Map, Cards (card_for_backend), search/status, replace_backend (unter RLock)."},
+  search_flow: {name:"search_flow.py", path:"memrack_core/ltm/search_flow.py", lines:371, layer:"LTM-Steuerung", desc:"explicit_search: Capability-Routing nur aus Cards (kein hartes Modus-Tupel), Parallel-Fan-out, Fehlerisolierung je Job, RRF, touch, cache_scope (T-056), ehrliche Fehler + Hint."},
+  executor: {name:"executor.py", path:"memrack_core/ltm/executor.py", lines:150, layer:"LTM-Steuerung", desc:"fan_out: Daemon-Threads mit max_workers-Gate, Gesamt-Zeitbudget, Teilresultate, Fehlerisolierung, deterministische Job-Reihenfolge; hängende Jobs blockieren keinen Prozess-Exit."},
+  rrf: {name:"rrf.py", path:"memrack_core/ltm/rrf.py", lines:138, layer:"LTM-Steuerung", desc:"RRF k=60, Collapse per Target (hit_key), deterministischer Tiebreak; rank-Parsing mit Fallback 99 (nie Crash durch kaputte Ranks)."},
+  write: {name:"write.py", path:"memrack_core/ltm/write.py", lines:223, layer:"LTM-Steuerung", desc:"write_fact: Zielwahl explizit > default_backend > base-db > erstes writeable; kind-Validierung (curation→curated); callable(write)-Gate; Event WriteCommitted."},
+  ingest: {name:"ingest.py", path:"memrack_core/ltm/ingest.py", lines:823, layer:"LTM-Steuerung", desc:"ingest_jobs-Queue: enqueue, atomarer Claim (State-Recheck im UPDATE), Worker mit Checkpoints/Resume, Chunk-Manifest-Fingerprint, einheitliche Stuck-Law (worker_live/STALE_RUNNING_S), Replacement per source_ref."},
+  cards: {name:"cards.py · capabilities.py", path:"memrack_core/ltm/cards.py + capabilities.py", lines:186, layer:"LTM-Steuerung", desc:"Card als Datum: card_for_backend(backend, manifest) → kernel-contracts.Card; Capabilities aus callable(...) (search/write/get/pages/ingest), union_modes deterministisch."},
+  docking: {name:"registry.py · docking.py · conformance.py", path:"memrack_core/ltm/registry.py + docking.py + conformance.py", lines:2069, layer:"LTM-Steuerung", desc:"Discovery (builtins + docked manifests, disabled-=park, 2-Pass, Orphan-Shim-Erkennung), Docking-Maschine (probe → draft card + shim → dock → drift → grace/retention), Conformance-Prüflauf (Card-Delivery-Law)."},
+  base_db: {name:"base_db.py", path:"memrack_core/ltm/backends/base_db.py", lines:756, layer:"Backends", desc:"Stdlib-Floor: facts + pointers + FTS5; sha256-Dedupe; write/search(fts, pointers)/get/touch; on_memory_write-Mirror mit Ownership; 0600/0700 über kernel.paths."},
+  wiki: {name:"wiki.py", path:"memrack_core/ltm/backends/wiki.py", lines:409, layer:"Backends", desc:"WikiIndex (stat-first rescan, Tombstones, Snippets, L<n>-Targets), search_flow fts; get(target) ganze Seite, put(target, content, base_rev) mit conflict/written/created und Pfad-Containment."},
+  vec: {name:"vec.py", path:"memrack_core/ltm/backends/vec.py", lines:1001, layer:"Backends", desc:"Vektor-Backend: Chunking + Sidecar-Kontext-Header, sqlite-vec (lazy), Embed-Client (ollama/nomic), add_source/ingest_status/remove_source, get/touch; async Queue in ingest.py."},
+  state_epi: {name:"state_epi.py", path:"memrack_core/ltm/backends/state_epi.py", lines:262, layer:"Backends", desc:"state-episodic: read-only über Hermes state.db, mode episodic, get(target); ehrliche Degradation ohne state.db."},
+  cat_proxy: {name:"_catalog_proxy.py", path:"memrack_core/ltm/backends/_catalog_proxy.py", lines:546, layer:"Backends", desc:"CatalogProxyBackend (mirror-not-rebuild): dockt installierten, inaktiven Katalog-Provider als Backend; prefetch-Fusion, system_prompt_block mit Herkunfts-Header, Tool-Mirror via namechain, Decision-Laws fail-closed, Loader-Seam."},
+  contracts: {name:"contracts.py", path:"memrack_core/kernel/contracts.py", lines:698, layer:"Kernel", desc:"Typen (geteilt LTM+WM): ScopeKey, SearchRequest, Hit, Card (+get/pages/ingest), SearchAnswer, IngestJob, Pin/Hint/SelectionPolicy/SelectionResult; hit_key, union_modes, estimate_tokens, query_tokens."},
+  paths: {name:"paths.py", path:"memrack_core/kernel/paths.py", lines:429, layer:"Kernel", desc:"Scope-Verzeichnisse (0700), Datei-Rechte (0600), Containment (Symlink-sicher), atomic_write_text, default_hermes_home."},
+  config: {name:"config.py", path:"memrack_core/kernel/config.py", lines:645, layer:"Kernel", desc:"Eine Config-Wahrheit je Modus: Abschnitte ltm + wm, fail-closed, unknown lossless, non-finite ablehnend."},
+  log: {name:"log.py", path:"memrack_core/kernel/log.py", lines:45, layer:"Kernel", desc:"Logger, keine Prints."},
+  events: {name:"events.py", path:"memrack_core/kernel/events.py", lines:284, layer:"Kernel", desc:"Synchroner Event-Seam: WriteCommitted, TurnCompleted, IngestEnqueued, MembershipChanged; Fehlerisolierung je Subscriber."},
+  telemetry: {name:"telemetry.py", path:"memrack_core/kernel/telemetry.py", lines:218, layer:"Kernel", desc:"Metrik-Registry Counter/Gauge/Timer in ltm.* / wm.* / kernel.*; deterministischer snapshot() — einzige Zahlenquelle für Dashboard & Adapter."}
+};
+
+const SCENARIOS = [
+  {
+    id: "explicit_search", title: "Explicit Search",
+    line: "Agent ruft memrack_search — Routing aus Cards, paralleler Fan-out, RRF, Heat-Touch, Answer zurück",
+    steps: [
+      {hot:["provider"], links:[], text:"Agent ruft das Tool memrack_search. provider.py (MemoryProvider-Bridge) nimmt den Tool-Call an — mode-agnostisch, egal ob embedded oder Daemon-Client."},
+      {hot:["provider","tools_reg"], links:[["provider","tools_reg"]], text:"Registry: ToolSpec memrack_search mit Schema; Handler validiert Args (limit/mode) und ruft den Client."},
+      {hot:["tools_reg","flows_explicit"], links:[["tools_reg","flows_explicit"]], text:"flows/explicit_search.run → delegiert an ltm.search_flow (keine eigene Routing-Logik, keine versteckten Sonderwege)."},
+      {hot:["flows_explicit","search_flow","cards"], links:[["flows_explicit","search_flow"],["search_flow","cards"]], text:"search_flow: SearchRequest validiert. Modi/Routing NUR aus den Cards (union_modes) — kein hartes _SEARCH_MODES-Tupel. Unbekannter Modus/Backend → ehrlicher Fehler mit Hint."},
+      {hot:["search_flow","executor"], links:[["search_flow","executor"]], text:"executor.fan_out: je (Backend × Mode) ein Job auf Daemon-Threads, max_workers-Gate, Gesamt-Zeitbudget, Teilresultate, Fehlerisolierung."},
+      {hot:["executor","base_db","wiki","vec","state_epi"], links:[["executor","base_db"],["executor","wiki"],["executor","vec"],["executor","state_epi"]], text:"Backend-Jobs laufen parallel: base_db (fts, pointers), wiki (fts), vec (vec), state_epi (episodic). Jeder Aufruf bekommt mode + limit; Fehler landen als engine_errors, andere laufen weiter."},
+      {hot:["rrf"], links:[["base_db","rrf"],["vec","rrf"]], text:"rrf.rrf_merge: RRF k=60, Collapse per Target (hit_key), deterministischer Tiebreak; kaputte ranks → Fallback 99, nie Crash."},
+      {hot:["search_flow","telemetry"], links:[["rrf","search_flow"]], text:"touch=True setzt Heat (hits++ je int-id); cache_scope(req, chosen, effective, rack_wide) bildet den Scope-Key fürs Cache-Gate (T-056). Telemetrie zählt ltm.* Latenz/Treffer."},
+      {hot:["search_flow","provider"], links:[["search_flow","provider"]], text:"SearchAnswer (hits, ms, engine_errors, rack_status, hint, cached=false) geht zurück — der Adapter formatiert nicht um (Wire-Form bleibt kompatibel)."}
+    ]
+  },
+  {
+    id: "modes", title: "Embedded vs. Daemon",
+    line: "Ein Store-Eigentümer: client.resolve fragt /health — Daemon gesund ⇒ (\"daemon\", url) ⇒ Plugin fragt nur die URL",
+    steps: [
+      {hot:["client","provider"], links:[["provider","client"]], text:"Plugin-Init: der Adapter fragt client.resolve(home, config, timeout=0.2) — die einzige Mode-Auflösung."},
+      {hot:["client","daemon_app"], links:[["client","daemon_app"]], text:"resolve probe: GET http://127.0.0.1:<port>/health (Loopback, kurz, ohne Token). Antwort {ok:true, mode:\"daemon\"} ⇒ (\"daemon\", url)."},
+      {hot:["client"], links:[], text:"make_client: DaemonMemoryClient (HTTP). Das Plugin fasst den Store NICHT an — der Daemon-Prozess ist der einzige Store-Eigentümer (Ingest-Worker nur dort)."},
+      {hot:["client","daemon_app","daemon_auth"], links:[["client","daemon_app"]], text:"POST /v1/search mit Bearer-Token. Gate-Order in app.dispatch: Loopback-Peer → Route (404/405) → Bearer (401) → Größe (413) → JSON (400) → Handler."},
+      {hot:["daemon_auth","daemon_app"], links:[["daemon_auth","daemon_app"]], text:"auth.py: Token 0600, hmac.compare_digest, nie im Log. resolve_scope: ScopeKey (hermes_home/Profil/Agent-Identity) je Operation — Cross-Scope wird abgelehnt."},
+      {hot:["daemon_app","search_flow","rack"], links:[["daemon_app","search_flow"]], text:"Daemon ruft dieselbe Service-Schicht (rack/search_flow/flows) — Antwort als JSON über HTTP zurück."},
+      {hot:["client","flows_explicit"], links:[["client","flows_explicit"]], text:"Andere Zweige: Daemon KONFIGURIERT aber unerreichbar ⇒ degraded (ehrlich, kein stiller Lokal-Fallback!). Keine Daemon-Config ⇒ embedded: LocalMemoryClient in-process, dieser Prozess besitzt Store + Ingest-Worker."},
+      {hot:["client","daemon_jobs","ingest"], links:[["daemon_jobs","ingest"]], text:"Im Daemon-Modus läuft der Ingest-Worker in daemon/jobs.py; im embedded Modus startet ihn der LocalMemoryClient. Nie zwei Worker zugleich."}
+    ]
+  },
+  {
+    id: "automatic_recall", title: "Automatic Recall",
+    line: "Turn-Eingabe → wm.recall (Generation-Guard) → Suche (touch=False) → Pinnwand → Selektion → EIN Block",
+    steps: [
+      {hot:["provider"], links:[], text:"Hook provider.prefetch(query, session_id) — einmal je Turn, vor dem Modellaufruf."},
+      {hot:["provider","flows_recall"], links:[["provider","flows_recall"]], text:"flows/automatic_recall.run: Query-Aufbereitung (User-Text + aktive Pins + Kontext); Suchfunktion wird mit touch=False gerufen (Recall schreibt keine Heat)."},
+      {hot:["flows_recall","wm_recall"], links:[["flows_recall","wm_recall"]], text:"wm/recall: gestufte Suche (fts/pointers sofort, vec vorgewärmt), Generation-/Session-Guard: verspätete Antworten einer alten Generation werden verworfen."},
+      {hot:["wm_recall","search_flow"], links:[["wm_recall","search_flow"]], text:"Injizierte search_fn = ltm.search_flow.explicit_search (bzw. Client.search) — WM importiert nie LTM-Interna."},
+      {hot:["wm_recall","wm_ops","wm_pin"], links:[["wm_recall","wm_ops"],["wm_ops","wm_pin"]], text:"wm.ops.publish: Treffer werden Pins (ref, backend, content, source, tokens, turn). pinboard.seed/refresh — Refresh nur durch frische Treffer."},
+      {hot:["wm_sel"], links:[["wm_pin","wm_sel"]], text:"wm/selection.select: Dedupe (hit_key), Priorität, Tokenbudget (estimate_tokens), Hysterese (4/1), stabile Reihenfolge → Tail-Block + dropped-Liste mit Gründen."},
+      {hot:["provider","ctx_engine"], links:[["wm_sel","provider"]], text:"Der Adapter injiziert EINEN Block (prefetch-Schiene oder select_context — nie Doppel-Injektion)."},
+      {hot:["wm_pin","wm_ops","telemetry"], links:[["wm_ops","wm_pin"]], text:"Turn-Ende: advance_turn → Pinnwand-Decay −1/Turn, Eviction unter Schwelle, Scope-Reset bei Session-Wechsel; Telemetrie wm.* (Hints, Pins, Hit-Ratio)."}
+    ]
+  },
+  {
+    id: "context_selection", title: "Context Selection",
+    line: "WM-Snapshot → Dedupe/Priorität/Budget/Hysterese → stabiler Tail-Block (Request-only)",
+    steps: [
+      {hot:["ctx_engine"], links:[], text:"ContextEngine.select_context: der Host fragt an, welcher Kontext in den Prompt gehört."},
+      {hot:["ctx_engine","flows_ctx"], links:[["ctx_engine","flows_ctx"]], text:"flows/context_selection.run: Request-only — Historie bleibt unverändert, nur dieser Request bekommt den Block."},
+      {hot:["flows_ctx","wm_ops","wm_pin"], links:[["flows_ctx","wm_ops"]], text:"wm.ops.snapshot() liest die Pinnwand (Pin-Daten, unter Lock)."},
+      {hot:["wm_sel"], links:[["wm_pin","wm_sel"]], text:"wm.selection.select: Priorität → Tokenbudget → Hysterese 4/1 (Flackern vermeiden) → stabile Reihenfolge → tail_block + selected + dropped."},
+      {hot:["telemetry","daemon_dash"], links:[["wm_sel","telemetry"],["telemetry","daemon_dash"]], text:"Zähler wm.* (selected/evicted Tokens, Hysterese-Skips). Das Dashboard liest ausschließlich kernel.telemetry.snapshot()."}
+    ]
+  },
+  {
+    id: "maintenance", title: "Memory Maintenance",
+    line: "Turn abgeschlossen → Decay-Tick → Refresh → Ingest-Trigger → Telemetrie",
+    steps: [
+      {hot:["provider","ctx_engine"], links:[], text:"Turn zu Ende: provider.sync_turn und/oder context_engine.on_turn_complete."},
+      {hot:["flows_maint"], links:[["provider","flows_maint"],["ctx_engine","flows_maint"]], text:"flows/maintenance.run: Decay-Tick (immer) → Refresh durch frische Treffer (falls übergeben) → optionaler Ingest-Trigger → Telemetrie."},
+      {hot:["flows_maint","wm_ops","wm_pin"], links:[["flows_maint","wm_ops"]], text:"wm.ops.advance_turn: Pinnwand-Decay −1 je Turn, Eviction unter Schwelle, Scope-Reset bei Session-Wechsel."},
+      {hot:["flows_maint","ingest","write"], links:[["flows_maint","ingest"]], text:"Ingest-Trigger (injizierte ingest_fn): enqueue in ingest_jobs. Fehler isoliert — ein kaputter Trigger killt nicht den Turn-Abschluss."},
+      {hot:["telemetry"], links:[["flows_maint","telemetry"]], text:"kernel.telemetry: ltm.*/wm.* Zähler aktualisiert; snapshot() deterministisch fürs Dashboard."}
+    ]
+  },
+  {
+    id: "ingest", title: "Ingest (vec async)",
+    line: "source_ref → ingest_jobs → Worker (Claim atomar) → Chunks + Checkpoint (Fingerprint) → mode=vec",
+    steps: [
+      {hot:["tools_reg","provider"], links:[["provider","tools_reg"]], text:"Agent ruft memrack_vec_add (oder Backend.add_source) mit source_ref und text/path."},
+      {hot:["tools_reg","ingest","vec"], links:[["tools_reg","ingest"]], text:"ltm/ingest.enqueue: ingest_jobs-Zeile (queued), alter Checkpoint (idx_meta) weg; Re-Ingest auf denselben source_ref ersetzt per Replacement-Law."},
+      {hot:["daemon_jobs","ingest"], links:[["daemon_jobs","ingest"]], text:"Worker (daemon/jobs.py im Daemon-Modus, sonst embedded): Claim atomar (State-Recheck state='queued' im UPDATE); Stuck-Law: worker_live ODER Alter > STALE_RUNNING_S (15 min)."},
+      {hot:["vec"], links:[["ingest","vec"]], text:"vec.py: Chunking (chunk_chars/overlap), Sidecar-Kontext-Header, Embed-Batch (ollama/nomic, injizierbarer Embedder), sqlite-vec (lazy import)."},
+      {hot:["ingest","vec"], links:[["vec","ingest"]], text:"_commit_batch: Chunk-Rows + Checkpoint + Zähler in EINER Transaktion; Checkpoint trägt den Fingerprint der Chunk-Manifeste → Resume nur bei Job-ID+total+Fingerprint, sonst Partial-Cleanup + Neustart."},
+      {hot:["search_flow","vec"], links:[["vec","search_flow"]], text:"Fertige Chunks erscheinen in search_flow im Mode vec — der nächste Recall (touch=False) findet sie."}
+    ]
+  },
+  {
+    id: "write_mirror", title: "Write & Mirror",
+    line: "Tool oder Memory-Hook → write_fact (Zielwahl) → base_db (sha256-Dedupe, RYW) → Event → Pinnwand-Invalidierung",
+    steps: [
+      {hot:["provider","tools_reg"], links:[["provider","tools_reg"]], text:"Zwei Eintritte: Agent-Tool memrack_write ODER Host-Hook provider.on_memory_write (Mirror der builtin-Memory)."},
+      {hot:["tools_reg","write","client"], links:[["tools_reg","write"]], text:"ltm/write.write_fact: Zielwahl explizit > default_backend > base-db > erstes Backend mit callable(write); kind-Validierung (curation→curated); Fehler als Fehler-dict."},
+      {hot:["write","base_db"], links:[["write","base_db"]], text:"base_db.write: content strippen, sha256-Dedupe (INSERT OR IGNORE), target_hint oder base-db:<id>, FTS-Inkremental, commit — read-your-write."},
+      {hot:["events","kernel_events"], links:[["write","events"]], text:"Event WriteCommitted über den synchronen Event-Seam; Subscriber-Fehler werden isoliert."},
+      {hot:["wm_pin"], links:[["events","wm_pin"]], text:"Pinnwand-Invalidierung: betroffene Targets fliegen aus dem WM-Buffer (invalidate_targets(backend)); nächster Recall holt frisch."}
+    ]
+  },
+  {
+    id: "tool_mirror", title: "Tool Mirror (Catalog-Provider)",
+    line: "Dock-Shim → _catalog_proxy → 64-Cap-Namenskette → Mirror-Map → Provider.handle_tool_call",
+    steps: [
+      {hot:["docking","cat_proxy"], links:[["docking","cat_proxy"]], text:"docking.write_draft_card schreibt Karte (backends.d/<provider>.yaml) + Binding-Shim; DEFAULT_ADAPTER_MODULE zeigt aufs Kernmodul _catalog_proxy."},
+      {hot:["cat_proxy","catalog_loader"], links:[["cat_proxy","catalog_loader"]], text:"Shim → from_dock(provider): Proxy-Backend mit Name + Dock-Marker; der Provider-Loader kommt über set_provider_loader (registriert der Adapter in catalog_loader.py)."},
+      {hot:["tools_nc"], links:[["cat_proxy","tools_nc"]], text:"tools/namechain: memrack__<provider>__<tool> → >64 Zeichen: mr__… → >64: mr__<p>__<t>__<hash4>; Kollision ⇒ MirrorNameError fail-closed."},
+      {hot:["tools_mir","cat_proxy"], links:[["tools_nc","tools_mir"]], text:"tools/mirror: MirrorMap effektiv↔Original; Decision-Law aus der Karte (mirror_decision, fail-closed off). Original-Toolnamen werden abgelehnt."},
+      {hot:["provider","cat_proxy"], links:[["tools_mir","provider"]], text:"dispatch mappt effektiv → Original und ruft provider.handle_tool_call — mirror-not-rebuild, der Provider behält Store/Config/Deps."}
+    ]
+  }
+];
+
+const $ = s => document.querySelector(s);
+const layout = $("#layout"), linksSvg = $("#links");
+let state = { scenario:0, step:0, running:false, timer:null, speed:1.4, selected:null };
+
+function buildScenButtons(){
+  const seg = $("#scenSeg");
+  SCENARIOS.forEach((s,i)=>{
+    const b=document.createElement("button");
+    b.textContent=s.title; b.dataset.s=i;
+    if(i===0) b.classList.add("on");
+    b.addEventListener("click",()=>selectScenario(i));
+    seg.appendChild(b);
+  });
+}
+
+function clearHighlights(){
+  document.querySelectorAll(".mod.active").forEach(m=>m.classList.remove("active"));
+  linksSvg.innerHTML="";
+}
+
+function centerOf(el){
+  const r=el.getBoundingClientRect(), w=layout.getBoundingClientRect();
+  return { x: r.left + r.width/2 - w.left, y: r.top + r.height/2 - w.top };
+}
+
+function drawLinks(pairs){
+  linksSvg.innerHTML="";
+  const w=layout.scrollWidth, h=layout.scrollHeight;
+  linksSvg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  linksSvg.setAttribute("width", w); linksSvg.setAttribute("height", h);
+  pairs.forEach(([a,b])=>{
+    const ea=document.querySelector(`.mod[data-id="${a}"]`), eb=document.querySelector(`.mod[data-id="${b}"]`);
+    if(!ea||!eb) return;
+    const p=centerOf(ea), q=centerOf(eb);
+    const line=document.createElementNS("http://www.w3.org/2000/svg","line");
+    line.setAttribute("x1",p.x); line.setAttribute("y1",p.y);
+    line.setAttribute("x2",q.x); line.setAttribute("y2",q.y);
+    linksSvg.appendChild(line);
+    const dot=document.createElementNS("http://www.w3.org/2000/svg","circle");
+    dot.setAttribute("cx",q.x); dot.setAttribute("cy",q.y); dot.setAttribute("r",2.6);
+    linksSvg.appendChild(dot);
+  });
+}
+
+function renderStep(){
+  const sc=SCENARIOS[state.scenario];
+  const st=sc.steps[state.step];
+  $("#scenarioLine").textContent=sc.line;
+  $("#stepCount").textContent=`Step ${state.step+1} / ${sc.steps.length}`;
+  $("#stepText").textContent=st.text;
+  clearHighlights();
+  (st.hot||[]).forEach(id=>{
+    const el=document.querySelector(`.mod[data-id="${id}"]`);
+    if(el) el.classList.add("active");
+  });
+  drawLinks(st.links||[]);
+}
+
+function selectScenario(i){
+  stopPlay();
+  state.scenario=i; state.step=0;
+  document.querySelectorAll("#scenSeg button").forEach(b=>b.classList.toggle("on", Number(b.dataset.s)===i));
+  renderStep();
+}
+
+function nextStep(){
+  const sc=SCENARIOS[state.scenario];
+  if(state.step < sc.steps.length-1){ state.step++; renderStep(); }
+  else stopPlay();
+}
+
+function startPlay(){
+  if(state.running) return;
+  state.running=true; $("#playBtn").textContent="⏸ Pause";
+  state.timer=setInterval(()=>{
+    const sc=SCENARIOS[state.scenario];
+    if(state.step < sc.steps.length-1){ state.step++; renderStep(); } else { stopPlay(); }
+  }, Math.round(1500/state.speed));
+}
+
+function stopPlay(){
+  state.running=false;
+  if(state.timer){ clearInterval(state.timer); state.timer=null; }
+  $("#playBtn").textContent="▶ Start";
+}
+
+function resetScenario(){
+  stopPlay(); state.step=0;
+  clearHighlights();
+  const sc=SCENARIOS[state.scenario];
+  $("#scenarioLine").textContent=sc.line;
+  $("#stepCount").textContent=`Step 0 / ${sc.steps.length}`;
+  $("#stepText").textContent="Szenario wählen und ▶ Start drücken — oder ein Modul anklicken.";
+}
+
+function showModule(id){
+  const m=MODULES[id]; if(!m) return;
+  document.querySelectorAll(".mod.sel").forEach(x=>x.classList.remove("sel"));
+  const el=document.querySelector(`.mod[data-id="${id}"]`);
+  if(el) el.classList.add("sel");
+  $("#info").innerHTML=`
+    <h2>${m.name}</h2>
+    <div class="path">${m.path}</div>
+    <p>${m.desc}</p>
+    <div class="tags"><span class="tag">${m.lines} Zeilen</span><span class="tag">${m.layer}</span><span class="tag">Status: fertig</span></div>`;
+}
+
+document.addEventListener("click", e=>{
+  const mod=e.target.closest(".mod[data-id]");
+  if(mod){ showModule(mod.dataset.id); }
+});
+$("#playBtn").addEventListener("click", ()=> state.running ? stopPlay() : startPlay());
+$("#stepBtn").addEventListener("click", ()=>{ stopPlay(); nextStep(); });
+$("#resetBtn").addEventListener("click", resetScenario);
+$("#speed").addEventListener("input", e=>{ state.speed=parseFloat(e.target.value); if(state.running){ stopPlay(); startPlay(); } });
+window.addEventListener("resize", ()=>{ const st=SCENARIOS[state.scenario].steps[state.step]; drawLinks(st.links||[]); });
+
+buildScenButtons();
+resetScenario();
+</script>
+</body>
+</html>
