@@ -62,6 +62,11 @@
   .mod.active { border-color:var(--acc); background:rgba(77,163,255,.16); box-shadow:0 0 0 1px rgba(77,163,255,.35), 0 0 18px rgba(77,163,255,.18); }
   .mod.active .n::before { background:var(--acc); }
   .mod.sel { outline:1px solid var(--acc2); outline-offset:1px; }
+  .mod.pulse { animation:pulse .45s ease; }
+  @keyframes pulse { 0%{transform:scale(1)} 40%{transform:scale(1.05)} 100%{transform:scale(1)} }
+  #token { position:absolute; width:14px; height:14px; border-radius:50%; background:var(--acc);
+           box-shadow:0 0 14px var(--acc); z-index:6; pointer-events:none; display:none;
+           transition:left .45s cubic-bezier(.4,0,.2,1), top .45s cubic-bezier(.4,0,.2,1); }
   svg#links { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:3; overflow:visible; }
   svg#links line { stroke:var(--acc); stroke-width:1.6; stroke-dasharray:5 4; animation:dash 1s linear infinite; opacity:.9; }
   svg#links circle { fill:var(--acc); }
@@ -113,6 +118,7 @@
     <div class="step-text" id="stepText">Szenario wählen und ▶ Start drücken — oder ein Modul anklicken.</div>
     <div class="diagram-wrap">
       <svg id="links"></svg>
+      <div id="token"></div>
       <div class="layout" id="layout">
 
         <div class="col">
@@ -363,7 +369,7 @@ const SCENARIOS = [
 
 const $ = s => document.querySelector(s);
 const layout = $("#layout"), linksSvg = $("#links");
-let state = { scenario:0, step:0, running:false, timer:null, speed:1.4, selected:null };
+let state = { scenario:0, step:0, running:false, timer:null, speed:1.4, selected:null, prevPrimary:null };
 
 function buildScenButtons(){
   const seg = $("#scenSeg");
@@ -374,6 +380,31 @@ function buildScenButtons(){
     b.addEventListener("click",()=>selectScenario(i));
     seg.appendChild(b);
   });
+}
+
+function hideToken(){ const t=$("#token"); if(t){ t.style.display="none"; } }
+
+function moveToken(prevId, curId, instant){
+  const tok=$("#token");
+  if(!tok) return;
+  const curEl=curId ? document.querySelector(`.mod[data-id="${curId}"]`) : null;
+  if(!curEl){ tok.style.display="none"; return; }
+  const wrap=document.querySelector(".diagram-wrap").getBoundingClientRect();
+  const r=curEl.getBoundingClientRect();
+  const x=r.left + r.width/2 - wrap.left - 7;
+  const y=r.top + r.height/2 - wrap.top - 7;
+  if(instant || !prevId){
+    tok.style.transition="none";
+    tok.style.display="block";
+    tok.style.left=x+"px"; tok.style.top=y+"px";
+    void tok.offsetWidth;
+    tok.style.transition="";
+  } else {
+    tok.style.display="block";
+    tok.style.left=x+"px"; tok.style.top=y+"px";
+  }
+  document.querySelectorAll(".mod.pulse").forEach(m=>m.classList.remove("pulse"));
+  document.querySelectorAll(".mod.active").forEach(m=>{ void m.offsetWidth; m.classList.add("pulse"); });
 }
 
 function clearHighlights(){
@@ -417,11 +448,15 @@ function renderStep(){
     if(el) el.classList.add("active");
   });
   drawLinks(st.links||[]);
+  const primary=(st.hot||[])[0]||null;
+  moveToken(state.prevPrimary, primary, state.prevPrimary===null || state.prevPrimary===primary && state.step===0);
+  state.prevPrimary=primary;
 }
 
 function selectScenario(i){
   stopPlay();
-  state.scenario=i; state.step=0;
+  state.scenario=i; state.step=0; state.prevPrimary=null;
+  hideToken();
   document.querySelectorAll("#scenSeg button").forEach(b=>b.classList.toggle("on", Number(b.dataset.s)===i));
   renderStep();
 }
@@ -448,8 +483,8 @@ function stopPlay(){
 }
 
 function resetScenario(){
-  stopPlay(); state.step=0;
-  clearHighlights();
+  stopPlay(); state.step=0; state.prevPrimary=null;
+  clearHighlights(); hideToken();
   const sc=SCENARIOS[state.scenario];
   $("#scenarioLine").textContent=sc.line;
   $("#stepCount").textContent=`Step 0 / ${sc.steps.length}`;
