@@ -30,6 +30,17 @@ Laws baked in here:
   `selected`, `dropped`, `section`, `hint`.
 - Telemetry is best effort and never aborts a recall:
   `wm.flows.automatic_recall.runs`, `.hits`, `.stale`.
+- Dispatcher path (`dispatcher` = the client's global `RecallScheduler`): the
+  flow prepares the query via `wm.prepare_query`, submits the `(backend, mode)`
+  candidates ONCE (`scheduler.request(session, epoch, query, candidates,
+  on_result, limit=..., epoch_ok=...)`, `touch=False` lives in the client
+  search seam) and returns immediately with a result dict built from the
+  CURRENT pinboard (`wm.select`). The `on_result` callback publishes arriving
+  hits via `wm.publish(hits)` only while `wm.epoch == epoch`; after a session
+  boundary (`reset`/`bind_scope` bumps the epoch) a late result is discarded
+  and counted in `wm.flows.automatic_recall.stale`. The result carries the
+  extra key `dispatched` (`{"backend:mode": action}`). Without a dispatcher
+  the synchronous path above is unchanged.
 """
 
 from __future__ import annotations
@@ -40,6 +51,7 @@ from typing import Any
 from memrack_core.kernel import telemetry
 from memrack_core.kernel.contracts import SearchRequest, SelectionPolicy
 from memrack_core.ltm import search_flow
+from memrack_core.ltm.capabilities import union_modes
 from memrack_core.wm.ops import WmOps
 
 from .explicit_search import rack_parts
@@ -93,6 +105,81 @@ def _policy(policy: Any) -> SelectionPolicy | None:
     return None
 
 
+def _rack_candidates(rack: Any) -> list[tuple[str, str]]:
+    """(backend, mode) pairs from the rack's card table (union_modes per card)."""
+    if rack is None:
+        return []
+    _backends, cards = rack_parts(rack)
+    out: list[tuple[str, str]] = []
+    for name in sorted(cards):
+        for mode in union_modes(cards, names=[name]):
+            out.append((name, mode))
+    return out
+
+
+def _run_dispatched(
+    rack: Any,
+    wm: WmOps,
+    query: Any,
+    *,
+    limit: int,
+    policy: SelectionPolicy | Mapping[str, Any] | None,
+    dispatcher: Any,
+    candidates: Any,
+) -> dict[str, Any]:
+    """Async scheduler path: enqueue once, render the current pinboard now."""
+    text = "" if query is None else str(query)
+    prepared = wm.prepare_query(text)
+    hint = wm.recall_engine.make_hint(text or prepared, source="recall")
+    scope = wm.pinboard.scope
+    session = scope.session if scope is not None else ""
+    epoch = wm.epoch
+    pairs = (
+        [(str(backend), str(mode)) for backend, mode in candidates]
+        if candidates is not None
+        else _rack_candidates(rack)
+    )
+
+    def on_result(hits: Any, backend: str, mode: str, result_query: str) -> None:
+        if wm.epoch != epoch:
+            _ping(telemetry.counter, M_STALE)
+            return
+        clean = [dict(hit) for hit in (hits or []) if isinstance(hit, Mapping)]
+        if not clean:
+            return
+        wm.publish(clean, query=result_query or prepared)
+        _ping(telemetry.counter, M_HITS, len(clean))
+
+    actions: dict[str, str] = {}
+    if prepared and pairs:
+        raw_actions = dispatcher.request(
+            session,
+            epoch,
+            prepared,
+            pairs,
+            on_result,
+            limit=limit,
+            epoch_ok=lambda expected: wm.epoch == expected,
+        )
+        for (backend, mode), action in dict(raw_actions or {}).items():
+            actions[f"{backend}:{mode}"] = str(action)
+    _ping(telemetry.counter, M_RUNS)
+    selected = wm.select(_policy(policy))
+    return {
+        "query": prepared,
+        "stale": False,
+        "generation": wm.generation,
+        "hits": [],
+        "published": {"added": 0, "refreshed": 0, "size": wm.pinboard.size},
+        "pins": [pin.as_dict() for pin in wm.snapshot()],
+        "selected": [pin.as_dict() for pin in selected.selected],
+        "dropped": [dict(item) for item in selected.dropped],
+        "section": selected.tail_block,
+        "hint": hint.as_dict(),
+        "dispatched": actions,
+    }
+
+
 def run(
     rack: Any,
     wm: WmOps,
@@ -101,10 +188,22 @@ def run(
     limit: int = 5,
     policy: SelectionPolicy | Mapping[str, Any] | None = None,
     search_fn: Callable[[str], Any] | None = None,
+    dispatcher: Any = None,
+    candidates: Any = None,
 ) -> dict[str, Any]:
     """Automatic recall -> injection section plus the guarded hits and pins."""
     if wm is None:
         raise TypeError("automatic_recall.run requires a WmOps instance")
+    if dispatcher is not None:
+        return _run_dispatched(
+            rack,
+            wm,
+            query,
+            limit=limit,
+            policy=policy,
+            dispatcher=dispatcher,
+            candidates=candidates,
+        )
     search = search_fn if search_fn is not None else _default_search(rack, limit)
     recalled = wm.recall(text=query, limit=limit, search_fn=search)
     _ping(telemetry.counter, M_RUNS)

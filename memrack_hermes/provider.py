@@ -382,10 +382,21 @@ class SessionWmStore:
             return ops
 
     def forget(self, session_id: str = "") -> bool:
-        """Drop one session's WM ops (fresh state on the next access)."""
+        """Drop one session's WM ops (fresh state on the next access).
+
+        The dropped ops is `reset()` first: its epoch bumps so late recall
+        results of the ended session can never publish on it.
+        """
         key = str(session_id or "")
         with self._lock:
-            return self._ops.pop(key, None) is not None
+            ops = self._ops.pop(key, None)
+        if ops is None:
+            return False
+        try:
+            ops.reset()
+        except Exception:
+            pass
+        return True
 
     def clear(self) -> None:
         with self._lock:
@@ -461,6 +472,7 @@ class _ProviderCore:
         self._registry_key: Any = None
         self._pending: dict[str, str] = {}
         self._last_recall: dict[str, dict[str, Any]] = {}
+        self._dispatched: dict[str, tuple[int, str]] = {}
         self._init_error: str | None = None
         self._closed = False
         self._lock = threading.RLock()
@@ -538,6 +550,7 @@ class _ProviderCore:
         with self._lock:
             self._pending.clear()
             self._last_recall.clear()
+            self._dispatched.clear()
             self._registry = None
             self._registry_key = None
         return None
@@ -606,12 +619,16 @@ class _ProviderCore:
         error: str | None = None,
     ) -> None:
         if result is not None:
+            dispatched = result.get("dispatched")
             record = {
                 "query": query,
                 "hits": len(result.get("hits") or []),
                 "selected": len(result.get("selected") or []),
                 "stale": bool(result.get("stale")),
                 "section_chars": len(section),
+                "dispatched": (
+                    len(dispatched) if isinstance(dispatched, Mapping) else 0
+                ),
                 "error": None,
             }
         else:
@@ -621,10 +638,64 @@ class _ProviderCore:
                 "selected": 0,
                 "stale": False,
                 "section_chars": 0,
+                "dispatched": 0,
                 "error": error,
             }
         with self._lock:
             self._last_recall[session_id] = record
+
+    def _recall_candidates(self, client: Any) -> list[tuple[str, str]]:
+        """Client-provided `(backend, mode)` candidates (empty on failure)."""
+        getter = getattr(client, "recall_candidates", None)
+        if not callable(getter):
+            return []
+        try:
+            raw = getter()
+        except Exception:
+            return []
+        out: list[tuple[str, str]] = []
+        for pair in raw if isinstance(raw, (list, tuple)) else ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                out.append((str(pair[0]), str(pair[1])))
+        return out
+
+    def _prefetch_dispatched(
+        self,
+        client: Any,
+        scheduler: Any,
+        wm: WmOps,
+        sid: str,
+        text: str,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Dispatcher prefetch: one recall per (session, epoch, question)."""
+        question = " ".join(str(text or "").split())
+        key = (wm.epoch, question)
+        with self._lock:
+            already = bool(question) and self._dispatched.get(sid) == key
+        if already:
+            # Turn 2/3: no new search — render the current pinboard only.
+            return automatic_recall_flow.run(
+                None,
+                wm,
+                text,
+                limit=limit,
+                policy=self._policy(),
+                search_fn=lambda query: [],
+            )
+        out = automatic_recall_flow.run(
+            None,
+            wm,
+            text,
+            limit=limit,
+            policy=self._policy(),
+            dispatcher=scheduler,
+            candidates=self._recall_candidates(client),
+        )
+        if out.get("dispatched"):
+            with self._lock:
+                self._dispatched[sid] = key
+        return out
 
     # ── recall hooks ──
 
@@ -652,14 +723,20 @@ class _ProviderCore:
             )
             return ""
         try:
-            out = automatic_recall_flow.run(
-                None,
-                wm,
-                text,
-                limit=limit,
-                policy=self._policy(),
-                search_fn=self._search_fn(client, limit),
-            )
+            scheduler = getattr(client, "recall_scheduler", None)
+            if scheduler is not None:
+                out = self._prefetch_dispatched(
+                    client, scheduler, wm, sid, text, limit
+                )
+            else:
+                out = automatic_recall_flow.run(
+                    None,
+                    wm,
+                    text,
+                    limit=limit,
+                    policy=self._policy(),
+                    search_fn=self._search_fn(client, limit),
+                )
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             _LOG.warning("memrack prefetch failed: %s", message)
@@ -740,11 +817,13 @@ class _ProviderCore:
             with self._lock:
                 self._pending.pop(old, None)
                 self._last_recall.pop(old, None)
+                self._dispatched.pop(old, None)
         elif kwargs.get("reset"):
             self._store.forget(new)
             with self._lock:
                 self._pending.pop(new, None)
                 self._last_recall.pop(new, None)
+                self._dispatched.pop(new, None)
         return None
 
     def on_session_end(self, messages: Any = None, **kwargs: Any) -> None:
@@ -755,6 +834,7 @@ class _ProviderCore:
             with self._lock:
                 self._pending.pop(sid, None)
                 self._last_recall.pop(sid, None)
+                self._dispatched.pop(sid, None)
         except Exception as exc:
             _LOG.warning("memrack on_session_end failed: %s: %s", type(exc).__name__, exc)
         return None

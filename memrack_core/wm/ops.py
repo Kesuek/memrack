@@ -21,6 +21,16 @@ Laws baked in here:
   hysteresis selection and remembers the selected refs for the next round;
   `reset` clears the pinboard, the turn clock, the scope and bumps the recall
   generation (in-flight recalls of the old session become stale).
+- `epoch` is the session epoch for late recall results from the global recall
+  scheduler: it starts at 0 and bumps ONLY in `bind_scope` and `reset` (the
+  session-boundary operations). Ordinary turns, `observe`, `publish`,
+  `advance_turn` and `select` never bump it, so results arriving on later
+  turns of the same session still publish. Callers pass `ops.epoch` as the
+  scheduler's `epoch_expected` and guard their callback with
+  `ops.epoch == epoch`.
+- `prepare_query(text)` builds the same bounded recall query as the automatic
+  recall engine (text + active pins + last context) without running a search;
+  the scheduler-driven flow uses it to enqueue the async search.
 """
 
 from __future__ import annotations
@@ -33,7 +43,7 @@ from memrack_core.kernel import telemetry
 from memrack_core.kernel.contracts import Hint, Pin, ScopeKey, SelectionPolicy, SelectionResult
 from . import selection
 from .pinboard import Pinboard
-from .recall import RecallEngine
+from .recall import RecallEngine, prepare_query
 
 __all__ = ["WmOps"]
 
@@ -102,6 +112,7 @@ class WmOps:
         self._last_hint: Hint | None = None
         self._observed_turn = 0
         self._previous_selected: tuple[str, ...] = ()
+        self._epoch = 0
         _ping(telemetry.gauge, M_PINS, self._pinboard.size)
 
     # ── state accessors ──
@@ -125,6 +136,20 @@ class WmOps:
     @property
     def generation(self) -> int:
         return self._recall_engine.generation
+
+    @property
+    def epoch(self) -> int:
+        """Session epoch: 0 at creation, bumped only by `bind_scope`/`reset`."""
+        with self._lock:
+            return self._epoch
+
+    def prepare_query(self, text: Any = None) -> str:
+        """The bounded recall query (text + active pins + last context)."""
+        with self._lock:
+            raw = self._last_text if text is None else text
+            pins = self._pinboard.snapshot()
+            context = self._last_context
+        return prepare_query(raw or "", pins=pins, last_context=context)
 
     # ── operations ──
 
@@ -239,6 +264,7 @@ class WmOps:
         with self._lock:
             cleared = self._pinboard.bind_scope(scope)
             self._recall_engine.bump()
+            self._epoch += 1  # session boundary: late results of the old scope are stale
             _ping(telemetry.gauge, M_PINS, self._pinboard.size)
             return cleared
 
@@ -247,6 +273,7 @@ class WmOps:
         with self._lock:
             cleared = self._pinboard.reset()
             generation = self._recall_engine.bump()
+            self._epoch += 1  # session boundary: late results of the old session are stale
             self._last_text = ""
             self._last_context = ""
             self._last_query = ""

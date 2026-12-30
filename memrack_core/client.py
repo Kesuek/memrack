@@ -45,10 +45,12 @@ from memrack_core.kernel import config as kernel_config
 from memrack_core.kernel import telemetry as kernel_telemetry
 from memrack_core.kernel.contracts import ScopeKey, SearchAnswer, SearchRequest
 from memrack_core.kernel.log import get_logger
+from memrack_core.ltm import search_flow as ltm_search_flow
 from memrack_core.ltm.rack import Rack
 from memrack_core.ltm.registry import discover_backends
 from memrack_core.ltm.write import write_fact
 from memrack_core.wm.ops import WmOps
+from memrack_core.wm.recall_scheduler import RecallScheduler
 
 __all__ = [
     "MODE_DAEMON",
@@ -304,8 +306,71 @@ class MemoryClient(ABC):
     def close(self) -> None:
         """Release local resources (idempotent)."""
 
+    # ── recall seam (non-abstract: the contract stays backward compatible) ──
+
+    def search_backend(
+        self,
+        backend: str,
+        mode: str,
+        query: str,
+        limit: int,
+        *,
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """One targeted (backend, mode) recall search, touch=False -> hits."""
+        return []
+
+    @property
+    def recall_scheduler(self) -> RecallScheduler | None:
+        """The client's process-wide recall scheduler (None when unavailable)."""
+        return None
+
+    def recall_candidates(self) -> list[tuple[str, str]]:
+        """Recall candidate `(backend, mode)` pairs derived from the rack cards."""
+        return []
+
+    def _recall_job(
+        self, backend: str, mode: str, query: str, limit: int, session_id: str
+    ) -> list[dict[str, Any]]:
+        """Scheduler run_job seam over `search_backend`."""
+        return self.search_backend(
+            backend, mode, query, limit, session_id=session_id
+        )
+
 
 _WRITE_KWARGS = ("tags", "backend", "session_id", "default_backend", "target_hint")
+
+
+def _candidates_from_cards(cards: Any) -> list[tuple[str, str]]:
+    """(backend, mode) candidate pairs from a card table/rack snapshot."""
+    if not isinstance(cards, Mapping):
+        return []
+    out: list[tuple[str, str]] = []
+    for name in sorted(cards):
+        card = cards[name]
+        if isinstance(card, Mapping):
+            raw_modes = card.get("modes") or card.get("search_modes") or ()
+        else:
+            raw_modes = getattr(card, "modes", None) or ()
+        if isinstance(raw_modes, str):
+            raw_modes = (raw_modes,)
+        seen: dict[str, None] = {}
+        for mode in raw_modes or ():
+            text = str(mode)
+            if text and text not in seen:
+                seen[text] = None
+                out.append((str(name), text))
+    return out
+
+
+def _scope_for_session(session_id: Any) -> ScopeKey:
+    """ScopeKey carrying the session when it is a valid contract session."""
+    if session_id:
+        try:
+            return ScopeKey(session=str(session_id))
+        except Exception:
+            return ScopeKey()
+    return ScopeKey()
 
 
 def _coerce_request(req: Any) -> SearchRequest:
@@ -404,13 +469,16 @@ class DaemonMemoryClient(MemoryClient):
         *,
         token: str | None = None,
         timeout: float = DEFAULT_REQUEST_TIMEOUT_S,
+        config: Any = None,
     ) -> None:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("daemon client needs a base_url")
         self._base_url = base_url.strip().rstrip("/")
         self._token = token if isinstance(token, str) and token.strip() else None
         self._timeout = float(timeout)
+        self._config = config
         self._closed = False
+        self._scheduler = RecallScheduler(config, run_job=self._recall_job)
 
     @property
     def mode(self) -> str:
@@ -419,6 +487,51 @@ class DaemonMemoryClient(MemoryClient):
     @property
     def url(self) -> str:
         return self._base_url
+
+    @property
+    def recall_scheduler(self) -> RecallScheduler:
+        return self._scheduler
+
+    def search_backend(
+        self,
+        backend: str,
+        mode: str,
+        query: str,
+        limit: int,
+        *,
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Targeted `/v1/search` with backend+mode+limit and `touch: false`."""
+        self._check_open()
+        request = SearchRequest(
+            query=str(query or ""),
+            mode=str(mode),
+            backend=str(backend),
+            limit=limit,
+            scope=_scope_for_session(session_id),
+        )
+        payload = request.as_dict()
+        payload["touch"] = False
+        try:
+            answer = self._request_json("POST", "/v1/search", payload)
+        except ClientError:
+            return []
+        if not isinstance(answer, Mapping):
+            return []
+        results = answer.get("results")
+        if not isinstance(results, list):
+            return []
+        return [dict(hit) for hit in results if isinstance(hit, Mapping)]
+
+    def recall_candidates(self) -> list[tuple[str, str]]:
+        """Candidate pairs from the daemon's rack card table (empty on failure)."""
+        try:
+            status = self.status()
+        except Exception:
+            return []
+        rack = status.get("rack") if isinstance(status, Mapping) else None
+        cards = rack.get("cards") if isinstance(rack, Mapping) else None
+        return _candidates_from_cards(cards)
 
     def _check_open(self) -> None:
         if self._closed:
@@ -580,8 +693,9 @@ class DaemonMemoryClient(MemoryClient):
         return out
 
     def close(self) -> None:
-        """No persistent transport: mark closed, later calls raise ClientClosedError."""
+        """Stop the recall scheduler, mark closed (later calls raise ClientClosedError)."""
         self._closed = True
+        self._scheduler.close()
 
 
 class DegradedMemoryClient(MemoryClient):
@@ -668,6 +782,7 @@ class LocalMemoryClient(MemoryClient):
         self._wm: dict[str, WmOps] = {}
         self._wm_lock = threading.RLock()
         self._closed = False
+        self._scheduler: RecallScheduler | None = None
 
     @property
     def mode(self) -> str:
@@ -676,6 +791,44 @@ class LocalMemoryClient(MemoryClient):
     @property
     def url(self) -> None:
         return None
+
+    @property
+    def recall_scheduler(self) -> RecallScheduler | None:
+        return self._scheduler
+
+    def search_backend(
+        self,
+        backend: str,
+        mode: str,
+        query: str,
+        limit: int,
+        *,
+        session_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """Targeted explicit search through the rack (touch=False) -> hits."""
+        rack = self.rack
+        backends, cards = rack_parts(rack)
+        request = SearchRequest(
+            query=str(query or ""),
+            mode=str(mode),
+            backend=str(backend),
+            limit=limit,
+            scope=_scope_for_session(session_id),
+        )
+        answer = ltm_search_flow.explicit_search(
+            backends, cards, request, touch=False
+        )
+        results = answer.get("results") if isinstance(answer, Mapping) else None
+        if not isinstance(results, list):
+            return []
+        return [dict(hit) for hit in results if isinstance(hit, Mapping)]
+
+    def recall_candidates(self) -> list[tuple[str, str]]:
+        """Candidate pairs from the embedded rack card table."""
+        self._require_ready()
+        rack = self.rack
+        _backends, cards = rack_parts(rack)
+        return _candidates_from_cards(cards)
 
     @property
     def rack(self) -> Rack:
@@ -744,6 +897,7 @@ class LocalMemoryClient(MemoryClient):
             ready[name] = backend
         self._load_errors = errors
         self._rack = Rack(ready)
+        self._scheduler = RecallScheduler(config, run_job=self._recall_job)
         return self
 
     def search(
@@ -862,10 +1016,18 @@ class LocalMemoryClient(MemoryClient):
         )
 
     def close(self) -> None:
-        """Shut every backend down and refuse further calls (idempotent)."""
+        """Shut the recall scheduler and every backend down (idempotent)."""
         if self._closed:
             return
         self._closed = True
+        scheduler = self._scheduler
+        if scheduler is not None:
+            try:
+                scheduler.close()
+            except Exception as exc:
+                _LOG.warning(
+                    "recall scheduler close failed: %s: %s", type(exc).__name__, exc
+                )
         rack = self._rack
         if rack is None:
             return
@@ -904,6 +1066,7 @@ def make_client(
             url,
             token=_token_of(settings),
             timeout=_request_timeout_of(settings),
+            config=config,
         )
     if mode == MODE_DEGRADED:
         return DegradedMemoryClient(url)

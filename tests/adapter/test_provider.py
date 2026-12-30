@@ -6,6 +6,7 @@ and daemon clients see identical calls) and every hook failure is honest
 """
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -667,6 +668,15 @@ def test_provider_live_roundtrip_over_the_embedded_client(monkeypatch, tmp_path)
             "relay listens on port 443" in str(hit.get("content", ""))
             for hit in found["results"]
         )
+        # prefetch takes the dispatcher path: turn 1 enqueues the search and
+        # renders the current (empty) pinboard; turn 2 renders arrived pins.
+        first = p.prefetch("relay", session_id="s1")
+        assert first == ""
+        wm = p._store.wm("s1")
+        deadline = time.monotonic() + 5.0
+        while wm.pinboard.size == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert wm.pinboard.size == 1
         section = p.prefetch("relay", session_id="s1")
         assert "relay listens on port 443" in section
         block = p.system_prompt_block()
