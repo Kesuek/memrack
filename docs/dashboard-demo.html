@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memrack daemon dashboard — demo</title>
+<style>
+  :root {
+    color-scheme: dark light;
+    --bg: #11151c;
+    --panel: #1a2029;
+    --line: #2b3442;
+    --text: #e6edf5;
+    --muted: #93a1b3;
+    --accent: #6fb3ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 1.25rem;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  header { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem 1rem; margin-bottom: 1rem; }
+  h1 { font-size: 1.15rem; margin: 0; }
+  .note { color: var(--muted); margin: 0; flex-basis: 100%; }
+  label { color: var(--muted); display: flex; gap: 0.4rem; align-items: center; }
+  input, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.3rem 0.55rem;
+  }
+  button { cursor: pointer; border-color: var(--accent); }
+  #error { color: #ff8f8f; margin: 0; flex-basis: 100%; min-height: 1.2em; }
+  main { display: grid; gap: 0.9rem; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 0.8rem 0.9rem;
+  }
+  h2 { font-size: 0.95rem; margin: 0 0 0.6rem; color: var(--accent); }
+  h3 { font-size: 0.9rem; margin: 0.6rem 0 0.25rem; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2rem 0.75rem; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .card { border-top: 1px solid var(--line); padding-top: 0.4rem; margin-top: 0.4rem; }
+  .chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+  .chip {
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0.15rem 0.55rem;
+    font-size: 0.8rem;
+    display: inline-flex;
+    gap: 0.35rem;
+  }
+  .chip strong { color: var(--muted); font-weight: normal; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>memrack daemon dashboard <span style="color:var(--accent);font-size:.8rem">· demo</span></h1>
+  <p class="note">Static demo snapshot rendered from the REAL kernel telemetry registry (sample data embedded — no daemon, no token needed).
+     The real page (<code>daemon/dashboard/index.html</code>) loads <code>/api/overview</code> from the daemon with the bearer token.
+     Read-only by construction: the dashboard never writes; it reads only status, queue summary and <code>kernel.telemetry.snapshot()</code>.</p>
+  <button id="tick" type="button">⟳ Simulate refresh</button>
+  <p id="error" role="alert"></p>
+</header>
+<main>
+  <section id="station-status" data-station="status">
+    <h2>Status</h2>
+    <dl id="status-grid"></dl>
+  </section>
+  <section id="station-backends" data-station="backends">
+    <h2>Backends &amp; cards</h2>
+    <div id="backends-list" class="empty">no overview loaded</div>
+  </section>
+  <section id="station-queue" data-station="queue">
+    <h2>Queue</h2>
+    <dl id="queue-grid"></dl>
+  </section>
+  <section id="station-telemetry" data-station="telemetry">
+    <h2>Telemetry</h2>
+    <div id="telemetry-chips" class="chips"><span class="empty">no snapshot loaded</span></div>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+  var SAMPLE = {
+ "ok": true,
+ "mode": "daemon",
+ "version": "0.13.0-rewrite-demo",
+ "status": {
+  "mode": "daemon",
+  "url": "http://127.0.0.1:8765",
+  "ok": true,
+  "error": null,
+  "error_kind": null,
+  "load_errors": [],
+  "rack": {
+   "backends": [
+    "base-db",
+    "state-episodic",
+    "wiki",
+    "vec",
+    "limbic"
+   ],
+   "cards": {
+    "base-db": {
+     "name": "base-db",
+     "best_for": "atomic facts + mirror of memory-writes; exact recall in milliseconds",
+     "limits": "ONE sentence per row on write; no prose recall, no vectors, no page writes",
+     "modes": [
+      "fts",
+      "pointers"
+     ],
+     "write": true,
+     "search": true,
+     "built_in": true,
+     "origin": "code",
+     "declared": [],
+     "env_gap": null,
+     "draft": null,
+     "pending_confirmation": null,
+     "pending_hint": null,
+     "mirrored_tools": null,
+     "forward_turns": null,
+     "forward_transcript": null,
+     "get": true,
+     "pages": false,
+     "ingest": false
+    },
+    "state-episodic": {
+     "name": "state-episodic",
+     "best_for": "episodic session history from Hermes state.db (read-only)",
+     "limits": "read-only; needs a state.db; excludes the live session by default",
+     "modes": [
+      "episodic"
+     ],
+     "search": true,
+     "write": false,
+     "get": true,
+     "built_in": true,
+     "origin": "code",
+     "declared": []
+    },
+    "wiki": {
+     "name": "wiki",
+     "best_for": "structural knowledge: whole markdown pages with headings and links",
+     "limits": "markdown only; needs a wiki root; line index is rebuildable",
+     "modes": [
+      "fts"
+     ],
+     "search": true,
+     "write": false,
+     "get": true,
+     "pages": true,
+     "built_in": true,
+     "origin": "code",
+     "declared": []
+    },
+    "vec": {
+     "name": "vec",
+     "best_for": "autonomous document corpus: semantic recall over ingested sources",
+     "limits": "needs an embedding model (ollama/nomic); opt-in; chunk-level units",
+     "modes": [
+      "vec"
+     ],
+     "search": true,
+     "write": false,
+     "get": true,
+     "ingest": true,
+     "built_in": true,
+     "origin": "code",
+     "declared": []
+    },
+    "limbic": {
+     "name": "limbic",
+     "best_for": "docked catalog provider — semantic + episodic memory for Hermes profiles",
+     "limits": "mirror-only (retrieval); writes stay with the provider",
+     "modes": [],
+     "search": false,
+     "write": false,
+     "get": false,
+     "built_in": false,
+     "origin": "docked",
+     "declared": [
+      "fts",
+      "vec"
+     ],
+     "draft": false,
+     "pending_confirmation": false,
+     "mirrored_tools": [
+      "remember",
+      "recall",
+      "forget"
+     ],
+     "forward_turns": false,
+     "forward_transcript": false
+    }
+   },
+   "counts": {
+    "backends": 5,
+    "cards": 5,
+    "search": 4,
+    "write": 1,
+    "get": 4,
+    "pages": 1,
+    "ingest": 1
+   }
+  }
+ },
+ "telemetry": {
+  "schema": 1,
+  "counters": {
+   "kernel.events.emitted": 5.0,
+   "kernel.events.write_committed": 5.0,
+   "ltm.flows.explicit_search.hits": 2.0,
+   "ltm.flows.explicit_search.runs": 1.0,
+   "wm.flows.automatic_recall.hits": 3.0,
+   "wm.flows.automatic_recall.runs": 1.0,
+   "wm.flows.context_selection.runs": 1.0,
+   "wm.flows.maintenance.runs": 1.0,
+   "wm.hints": 2.0,
+   "wm.pins.refreshed": 3.0,
+   "wm.recall.hits": 3.0,
+   "wm.recall.runs": 1.0,
+   "wm.selection.hysteresis_skips": 0.0,
+   "wm.selection.runs": 2.0
+  },
+  "gauges": {
+   "wm.pins": 3,
+   "wm.tokens.selected": 32
+  },
+  "timers": {}
+ },
+ "queue": {
+  "available": true,
+  "running": true,
+  "backend": "vec",
+  "counts": {
+   "queued": 1,
+   "running": 1,
+   "done": 3,
+   "failed": 0
+  }
+ }
+};
+
+  function byId(id) { return document.getElementById(id); }
+  function text(value) {
+    if (value === null || value === undefined || value === "") { return "—"; }
+    if (typeof value === "object") { return JSON.stringify(value); }
+    return String(value);
+  }
+  function row(dl, label, value) {
+    var dt = document.createElement("dt"); dt.textContent = label;
+    var dd = document.createElement("dd"); dd.textContent = text(value);
+    dl.appendChild(dt); dl.appendChild(dd);
+  }
+  function chip(name, value) {
+    var span = document.createElement("span"); span.className = "chip";
+    var key = document.createElement("strong"); key.textContent = name;
+    var val = document.createElement("span"); val.textContent = text(value);
+    span.appendChild(key); span.appendChild(val);
+    return span;
+  }
+  function renderStatus(data) {
+    var grid = byId("status-grid"); grid.textContent = "";
+    var status = data.status || {};
+    row(grid, "ok", data.ok);
+    row(grid, "mode", data.mode);
+    row(grid, "version", data.version);
+    row(grid, "client mode", status.mode);
+    row(grid, "url", status.url);
+    row(grid, "client ok", status.ok);
+    row(grid, "error", status.error);
+    row(grid, "error kind", status.error_kind);
+    row(grid, "load errors", (status.load_errors || []).length);
+  }
+  function renderBackends(data) {
+    var host = byId("backends-list"); host.textContent = ""; host.className = "";
+    var rack = (data.status || {}).rack || {};
+    var backends = rack.backends || [];
+    var cards = rack.cards || {};
+    if (!backends.length) {
+      var empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "no backends in the rack";
+      host.appendChild(empty); return;
+    }
+    backends.forEach(function (name) {
+      var card = cards[name] || {};
+      var block = document.createElement("div"); block.className = "card";
+      var title = document.createElement("h3"); title.textContent = name;
+      block.appendChild(title);
+      var dl = document.createElement("dl");
+      row(dl, "best for", card.best_for);
+      row(dl, "limits", card.limits);
+      row(dl, "modes", (card.modes || card.search_modes || []).join(", ") || "—");
+      row(dl, "capabilities", ["search","write","get","pages","ingest"].filter(function (c) { return card[c]; }).join(", ") || "—");
+      row(dl, "origin", card.origin);
+      if (card.declared && card.declared.length) { row(dl, "declared", card.declared.join(", ")); }
+      if (card.mirrored_tools) { row(dl, "mirrored tools", card.mirrored_tools.join(", ")); }
+      block.appendChild(dl);
+      host.appendChild(block);
+    });
+  }
+  function renderQueue(data) {
+    var grid = byId("queue-grid"); grid.textContent = "";
+    var queue = data.queue || {};
+    row(grid, "available", queue.available);
+    row(grid, "running", queue.running);
+    row(grid, "backend", queue.backend);
+    var counts = queue.counts || {};
+    var names = Object.keys(counts).sort();
+    if (!names.length) { row(grid, "counts", "idle"); }
+    else { names.forEach(function (state) { row(grid, "count " + state, counts[state]); }); }
+  }
+  function renderTelemetry(data) {
+    var host = byId("telemetry-chips"); host.textContent = "";
+    var snapshot = data.telemetry || {};
+    var groups = [["counter", snapshot.counters || {}], ["gauge", snapshot.gauges || {}], ["timer", snapshot.timers || {}]];
+    var shown = 0;
+    groups.forEach(function (group) {
+      var kind = group[0], entries = group[1];
+      Object.keys(entries).sort().forEach(function (name) {
+        host.appendChild(chip(kind + " " + name, entries[name])); shown += 1;
+      });
+    });
+    if (!shown) {
+      var empty = document.createElement("span"); empty.className = "empty";
+      empty.textContent = "no metrics recorded yet (schema " + text(snapshot.schema) + ")";
+      host.appendChild(empty);
+    }
+  }
+  function render(data) {
+    renderStatus(data); renderBackends(data); renderQueue(data); renderTelemetry(data);
+  }
+
+  // demo only: a refresh simulation that bumps counters/gauges (labelled demo, never part of the real page)
+  function simulateTick() {
+    var t = SAMPLE.telemetry;
+    var c = t.counters || {};
+    c["ltm.flows.explicit_search.runs"] = (c["ltm.flows.explicit_search.runs"] || 0) + 1;
+    c["ltm.flows.explicit_search.hits"] = (c["ltm.flows.explicit_search.hits"] || 0) + (1 + Math.floor(Math.random() * 3));
+    c["wm.flows.automatic_recall.runs"] = (c["wm.flows.automatic_recall.runs"] || 0) + 1;
+    c["wm.hints"] = (c["wm.hints"] || 0) + 1;
+    var sel = 24 + Math.floor(Math.random() * 20);
+    t.gauges["wm.tokens.selected"] = sel;
+    SAMPLE.queue.counts.queued = Math.max(0, Math.floor(Math.random() * 3));
+    render(SAMPLE);
+  }
+
+  byId("tick").addEventListener("click", simulateTick);
+  render(SAMPLE);
+})();
+</script>
+</body>
+</html>
