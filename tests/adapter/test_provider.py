@@ -359,6 +359,50 @@ def test_handle_tool_call_unknown_tool_is_honest_error_json():
     assert "memrack_search" in answer["known_tools"]
 
 
+def test_handle_tool_call_vec_add_routes_through_the_client_ingest_seam():
+    """`memrack_vec_add` works in both modes through `client.ingest(...)`."""
+    embedded = FakeClient()
+    assert not hasattr(embedded, "rack")
+    answer = json.loads(
+        _provider(embedded).handle_tool_call(
+            "memrack_vec_add",
+            {"source_ref": "wiki/relay.md", "text": "relay port 443", "chunk_chars": 900},
+        )
+    )
+    assert answer["status"] == "ingested"
+    assert [c for c in embedded.calls if c[0] == "ingest"] == [
+        ("ingest", "wiki/relay.md", {"text": "relay port 443", "chunk_chars": 900})
+    ]
+
+    daemon = FakeClient(
+        mode="daemon",
+        url="http://127.0.0.1:8765",
+        ingest_answer={
+            "status": "queued",
+            "source_ref": "wiki/relay.md",
+            "job_id": 7,
+            "chunks_total": 2,
+            "chunks_done": 0,
+        },
+    )
+    assert not hasattr(daemon, "rack")
+    answer = json.loads(
+        _provider(daemon).handle_tool_call(
+            "memrack_vec_add", {"source_ref": "wiki/relay.md", "path": "/docs/relay.md"}
+        )
+    )
+    assert answer == {
+        "status": "queued",
+        "source_ref": "wiki/relay.md",
+        "job_id": 7,
+        "chunks_total": 2,
+        "chunks_done": 0,
+    }
+    assert [c for c in daemon.calls if c[0] == "ingest"] == [
+        ("ingest", "wiki/relay.md", {"path": "/docs/relay.md"})
+    ]
+
+
 def test_handle_tool_call_without_client_is_honest_error_json(monkeypatch, tmp_path):
     monkeypatch.setattr(
         provider_mod, "_make_client", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("no"))

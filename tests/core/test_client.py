@@ -805,7 +805,7 @@ def test_memory_client_contract_is_abstract_and_implemented():
 
     assert inspect.isabstract(MemoryClient)
     assert set(MemoryClient.__abstractmethods__) == {
-        "mode", "url", "search", "write", "get", "status", "close",
+        "mode", "url", "search", "write", "ingest", "get", "status", "close",
     }
     with pytest.raises(TypeError):
         MemoryClient()
@@ -948,5 +948,341 @@ def test_local_client_session_pinboards_are_isolated(tmp_path):
         assert first.pinboard.scope.session == "s-1"
         assert second.pinboard.scope.session == "s-2"
         assert first.pinboard.size == 0 and second.pinboard.size == 0
+    finally:
+        client.close()
+
+
+# --- ingest: the one store-owner operation for vec corpus writes -------------
+
+
+class _Embed:
+    """Fake embedder for a real VecBackend (probe + deterministic dim-4 vectors)."""
+
+    def __call__(self, texts, timeout=300):
+        texts = list(texts)
+        if texts == ["memrack dimension probe"]:
+            return [[0.1, 0.2, 0.3, 0.4]]
+        return [[float(len(t)) % 7 / 7, 0.5, 0.25, 0.0] for t in texts]
+
+
+def _embedded_vec_client(monkeypatch, tmp_path, *, vec_async=False, embed=None, batch=32):
+    """A LocalMemoryClient whose discovered rack carries a real VecBackend.
+
+    Discovery is the seam: the patched `discover_backends` hands the client a
+    real `VecBackend` with an injected embedder, so initialize()/rack/ingest run
+    the production path without a network embedder.
+    """
+    from memrack_core import client as client_module
+    from memrack_core.client import LocalMemoryClient
+    from memrack_core.ltm.backends.vec import VecBackend
+
+    home = tmp_path / "hermes-home"
+    docs = tmp_path / "docs"
+    docs.mkdir(parents=True, exist_ok=True)
+    vec = VecBackend(embedder=embed or _Embed())
+    monkeypatch.setattr(
+        client_module, "discover_backends", lambda **kw: ({"vec": vec}, [])
+    )
+    config = {
+        "ltm": {
+            "enabled_backends": ["vec"],
+            "vec_backfill_batch": batch,
+            "vec_ingest_async": bool(vec_async),
+            "vec_ingest_roots": str(docs),
+        }
+    }
+    client = LocalMemoryClient().initialize(home, config)
+    return client, vec, docs
+
+
+def _chunked_text(chunks, word="SATZ"):
+    return " ".join(f"{word} {i:04d}: " + ("x" * 690) + "." for i in range(chunks))
+
+
+def test_local_client_ingest_without_a_vec_backend_is_the_existing_honest_error(tmp_path):
+    from memrack_core.client import LocalMemoryClient
+
+    client = LocalMemoryClient().initialize(tmp_path, {})
+    try:
+        out = client.ingest("wiki:relay.md", text="relay port 443")
+        assert out["error"] == (
+            "the vec backend is not in the rack (toggle 'vec_in_rack' on in the "
+            "memrack config)"
+        )
+        assert "hint" in out and "memrack_status" in out["hint"]
+    finally:
+        client.close()
+
+
+def test_local_client_ingest_refuses_missing_source_ref_and_dual_payload(tmp_path):
+    from memrack_core.client import LocalMemoryClient
+
+    client = LocalMemoryClient().initialize(tmp_path, {})
+    try:
+        missing = client.ingest("", text="body")
+        assert "source_ref required" in missing["error"]
+        assert "hint" in missing
+        both = client.ingest("r", text="t", path="/x")
+        assert "exactly ONE of text/path is required" in both["error"]
+        assert "hint" in both
+        neither = client.ingest("r")
+        assert "exactly ONE of text/path is required" in neither["error"]
+    finally:
+        client.close()
+
+
+# --- DaemonMemoryClient.ingest: POST /v1/ingest against a loopback stub -----
+
+
+def _ingest_stub(status=202, payload=None):
+    queued = payload if payload is not None else {
+        "status": "queued",
+        "source_ref": "notes.md",
+        "job_id": 4,
+        "chunks_est": 2,
+        "chunks_total": 2,
+        "chunks_done": 0,
+        "queue_len": 1,
+    }
+    return _Stub({("POST", "/v1/ingest"): lambda body, headers: (status, dict(queued))})
+
+
+def test_daemon_client_ingest_queues_a_job_over_post_v1_ingest():
+    stub = _ingest_stub()
+    try:
+        client = DaemonMemoryClient(stub.url, token="s3cret-token")
+        out = client.ingest(
+            "notes.md", text="alpha\nbeta", chunk_chars=900, chunk_overlap=50
+        )
+        assert out == {
+            "status": "queued",
+            "source_ref": "notes.md",
+            "job_id": 4,
+            "chunks_est": 2,
+            "chunks_total": 2,
+            "chunks_done": 0,
+            "queue_len": 1,
+        }
+        sent = stub.requests[-1]
+        assert (sent["method"], sent["path"]) == ("POST", "/v1/ingest")
+        assert sent["body"] == {
+            "source_ref": "notes.md",
+            "text": "alpha\nbeta",
+            "chunk_chars": 900,
+            "chunk_overlap": 50,
+        }
+        assert sent["headers"]["authorization"] == "Bearer s3cret-token"
+    finally:
+        stub.stop()
+
+
+def test_daemon_client_ingest_sends_path_unchanged_and_never_opens_it(tmp_path):
+    stub = _ingest_stub(
+        payload={
+            "status": "queued",
+            "source_ref": "wiki:remote.md",
+            "job_id": 9,
+            "chunks_est": 1,
+            "chunks_total": 1,
+            "chunks_done": 0,
+            "queue_len": 1,
+        }
+    )
+    try:
+        client = DaemonMemoryClient(stub.url)
+        remote_only = str(tmp_path / "only-on-the-daemon-host.md")
+        assert not Path(remote_only).exists()
+        out = client.ingest("wiki:remote.md", path=remote_only)
+        assert out["status"] == "queued" and out["job_id"] == 9
+        sent = stub.requests[-1]
+        assert sent["body"] == {"source_ref": "wiki:remote.md", "path": remote_only}
+        assert "text" not in sent["body"]
+        assert "chunk_chars" not in sent["body"]
+    finally:
+        stub.stop()
+
+
+def test_daemon_client_ingest_refuses_pages_honestly_without_a_request():
+    stub = _ingest_stub()
+    try:
+        client = DaemonMemoryClient(stub.url)
+        out = client.ingest("notes.md", text="body", pages=3)
+        assert out["error"] == "pages is only supported in embedded mode"
+        assert "hint" in out
+        assert stub.requests == []
+    finally:
+        stub.stop()
+
+
+def test_daemon_client_ingest_refuses_missing_source_ref_and_dual_payload():
+    stub = _ingest_stub()
+    try:
+        client = DaemonMemoryClient(stub.url)
+        missing = client.ingest("   ", text="body")
+        assert "source_ref required" in missing["error"] and "hint" in missing
+        both = client.ingest("r", text="t", path="/x")
+        assert "exactly ONE of text/path is required" in both["error"]
+        assert "hint" in both
+        neither = client.ingest("r")
+        assert "exactly ONE of text/path is required" in neither["error"]
+        assert stub.requests == []
+    finally:
+        stub.stop()
+
+
+def test_daemon_client_ingest_http_errors_are_honest_error_dicts():
+    for status in (503, 400):
+        stub = _Stub(
+            {
+                ("POST", "/v1/ingest"): lambda body, headers, s=status: (
+                    s,
+                    {"error": "daemon said no", "error_kind": "ingest_unavailable"},
+                )
+            }
+        )
+        try:
+            out = DaemonMemoryClient(stub.url).ingest("notes.md", text="body")
+            assert f"HTTP {status}" in out["error"]
+            assert out["error_kind"] == "daemon_http_error"
+            assert "hint" in out
+        finally:
+            stub.stop()
+
+
+def test_daemon_client_ingest_unreachable_is_an_honest_error_dict():
+    client = DaemonMemoryClient(_closed_port_url(), timeout=0.2)
+    out = client.ingest("notes.md", text="body")
+    assert "unreachable" in out["error"]
+    assert out["error_kind"] == "daemon_unavailable"
+    assert "hint" in out
+
+
+# --- DegradedMemoryClient.ingest: honest error, never a local write ----------
+
+
+def test_degraded_client_ingest_is_an_honest_error_without_local_fallback():
+    client = DegradedMemoryClient("http://127.0.0.1:8765")
+    out = client.ingest("notes.md", text="body")
+    assert "not reachable" in out["error"] or "not healthy" in out["hint"]
+    assert out["error_kind"] == "degraded"
+    assert "one store owner" in out["hint"]
+    assert "status" not in out and "job_id" not in out
+
+
+# --- LocalMemoryClient.ingest with a real vec backend (embedded owner) -------
+# contract-lock: the embedder is real code (VecBackend) with an injected fake
+# embedder; these tests pin the verbatim answer shapes and the store-owner
+# path resolution of the embedded client.
+
+
+def test_local_client_ingest_embedded_vec_ingests_synchronously(monkeypatch, tmp_path):
+    from memrack_core.kernel.contracts import SearchRequest
+
+    client, _vec, _docs = _embedded_vec_client(monkeypatch, tmp_path)
+    try:
+        out = client.ingest(
+            "wiki:relay.md", text="relay port 443 " * 20, chunk_chars=900
+        )
+        assert out["status"] == "ingested"
+        assert out["source_ref"] == "wiki:relay.md"
+        assert out["chunks_total"] == out["chunks_done"] >= 1
+        assert "job_id" not in out  # synchronous import finished, no job taken
+        answer = client.search(SearchRequest(query="relay port 443", mode="vec"))
+        assert answer["error"] is None
+        assert any(hit["backend"] == "vec" for hit in answer["results"])
+    finally:
+        client.close()
+
+
+def test_local_client_ingest_embedded_vec_queues_when_async_threshold_exceeded(
+    monkeypatch, tmp_path
+):
+    import time
+
+    client, vec, _docs = _embedded_vec_client(monkeypatch, tmp_path, vec_async=True)
+    try:
+        out = client.ingest("wiki:big.md", text=_chunked_text(65))
+        assert out["status"] == "queued"
+        assert isinstance(out["job_id"], int) and out["job_id"] > 0
+        assert out["chunks_est"] == 65 and out["chunks_total"] == 65
+        assert out["chunks_done"] == 0
+        assert out["source_ref"] == "wiki:big.md"
+        deadline = time.time() + 15.0
+        row = None
+        while time.time() < deadline:
+            row = vec._store.execute(
+                "SELECT state, chunks_done, chunks_total FROM ingest_jobs WHERE id = ?",
+                (out["job_id"],),
+            ).fetchone()
+            if row and row[0] == "done":
+                break
+            time.sleep(0.01)
+        assert row == ("done", 65, 65)
+        written = vec._store.execute(
+            "SELECT COUNT(*) FROM vecchunks WHERE source_ref = ?", ("wiki:big.md",)
+        ).fetchone()[0]
+        assert written == 65
+    finally:
+        client.close()
+
+
+def test_local_client_ingest_resolves_the_path_on_the_embedded_host(
+    monkeypatch, tmp_path
+):
+    client, _vec, docs = _embedded_vec_client(monkeypatch, tmp_path)
+    try:
+        doc = docs / "quelle.md"
+        doc.write_text("quelle text " * 40, encoding="utf-8")
+        out = client.ingest("wiki:quelle.md", path=str(doc), pages=2)
+        assert out["status"] == "ingested"
+        assert out["chunks_total"] == out["chunks_done"] >= 1
+    finally:
+        client.close()
+
+
+def test_local_client_ingest_engine_failure_is_an_honest_error(monkeypatch, tmp_path):
+    client, _vec, _docs = _embedded_vec_client(monkeypatch, tmp_path)
+    try:
+        out = client.ingest("wiki:empty.md", text="   ")
+        assert out["error"].startswith("vec ingest failed: ValueError: ")
+        assert out["source_ref"] == "wiki:empty.md"
+    finally:
+        client.close()
+
+
+class _RecordingVec:
+    name = "vec"
+    best_for = ""
+    limits = ""
+    built_in = True
+    search_modes = ("vec",)
+
+    def __init__(self):
+        self.calls = []
+
+    def add_source(self, **payload):
+        self.calls.append(payload)
+        return {"status": "ingested", "source_ref": payload["source_ref"]}
+
+
+def test_local_client_ingest_omits_none_kwargs_and_passes_pages_through(
+    monkeypatch, tmp_path
+):
+    from memrack_core import client as client_module
+    from memrack_core.client import LocalMemoryClient
+
+    vec = _RecordingVec()
+    monkeypatch.setattr(
+        client_module, "discover_backends", lambda **kw: ({"vec": vec}, [])
+    )
+    client = LocalMemoryClient().initialize(
+        tmp_path, {"ltm": {"enabled_backends": ["vec"]}}
+    )
+    try:
+        out = client.ingest("wiki:doc.pdf", path="/tmp/doc.pdf", pages=2)
+        assert out["status"] == "ingested"
+        assert vec.calls == [
+            {"source_ref": "wiki:doc.pdf", "path": "/tmp/doc.pdf", "pages": 2}
+        ]
     finally:
         client.close()

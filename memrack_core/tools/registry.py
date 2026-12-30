@@ -14,7 +14,7 @@ old provider surface):
     memrack_status       -> client.status()                (rack status + telemetry)
     memrack_import       -> client.write per builtin-memory entry (idempotent)
     memrack_dock         -> ltm.docking dock_list / dock / dock_show / dock_remove
-    memrack_vec_add      -> the rack's vec backend add_source
+    memrack_vec_add      -> client.ingest(...) (embedded vec add_source / daemon /v1/ingest)
     memrack_buffer_read  -> the session's WM ops summary (pinboard snapshot)
     memrack_card_review  -> the docked card review (review_fn seam over review_card)
 
@@ -37,7 +37,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from memrack_core.flows.explicit_search import rack_parts
 from memrack_core.kernel import paths as kernel_paths
 from memrack_core.kernel.contracts import (
     DEFAULT_LIMIT,
@@ -498,30 +497,14 @@ def _handle_buffer_read(
     return out
 
 
-def _rack_backend(client: MemoryClient, name: str) -> Any:
-    """One backend of the embedded client's rack, or None (no rack / not carried)."""
-    try:
-        rack = getattr(client, "rack", None)
-    except Exception:
-        return None
-    if rack is None:
-        return None
-    try:
-        backends, _cards = rack_parts(rack)
-    except TypeError:
-        return None
-    return backends.get(name)
-
-
 def _handle_vec_add(client: MemoryClient, args: Mapping[str, Any]) -> dict[str, Any]:
-    """Ingest ONE document into the vec store's own corpus (the backend's add_source)."""
-    engine = _rack_backend(client, "vec")
-    if engine is None or not callable(getattr(engine, "add_source", None)):
-        return {
-            "error": "the vec backend is not in the rack (toggle 'vec_in_rack' on "
-            "in the memrack config)",
-            "hint": "memrack_status shows the cards",
-        }
+    """Ingest ONE document through the client's `ingest` operation.
+
+    The store owner answers — embedded: the client's own rack vec backend
+    (`add_source`, `path` resolved on the plugin host); daemon: `POST /v1/ingest`
+    on the daemon (`path` resolved on the daemon host). This handler validates
+    the arguments and never touches a rack or a store itself.
+    """
     payload: dict[str, Any] = {}
     for key in _VEC_ADD_KEYS:
         value = args.get(key)
@@ -539,7 +522,7 @@ def _handle_vec_add(client: MemoryClient, args: Mapping[str, Any]) -> dict[str, 
             "hint": "pass the document as text or as a file path",
         }
     try:
-        out = engine.add_source(**payload)
+        out = client.ingest(**payload)
     except Exception as exc:
         return {
             "error": f"vec ingest failed: {type(exc).__name__}: {exc}",
@@ -785,10 +768,11 @@ def builtin_tool_specs(
 ) -> list[ToolSpec]:
     """The 8 built-in `ToolSpec`s wired to `client` (and the WM/docking seams).
 
-    Handlers are thin closures over the client: `search`/`write`/`status` go to
-    the client, `buffer_read` reads the session WM summary, `vec_add` calls the
-    rack's vec backend, `dock`/`card_review` drive the docking machine and
-    `import` writes the builtin-memory entries through the client's write path.
+    Handlers are thin closures over the client: `search`/`write`/`status`/
+    `vec_add` go to the client (the store owner answers), `buffer_read` reads
+    the session WM summary, `dock`/`card_review` drive the local host-profile
+    docking machine and `import` writes the builtin-memory entries through the
+    client's write path.
     """
     sid = str(session_id or "")
     return [

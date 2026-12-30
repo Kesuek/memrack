@@ -44,6 +44,7 @@ class FakeClient:
         search_results=None,
         status=None,
         write_answer=None,
+        ingest_answer=None,
         failing=(),
     ):
         self._mode = mode
@@ -54,6 +55,7 @@ class FakeClient:
         )
         self._status = status
         self._write_answer = write_answer
+        self._ingest_answer = ingest_answer
         self._failing = set(failing)
         self.closed = False
 
@@ -90,6 +92,18 @@ class FakeClient:
         self.calls.append(("get", target, dict(kwargs)))
         self._maybe_fail("get")
         return None
+
+    def ingest(self, source_ref, **kwargs):
+        self.calls.append(("ingest", source_ref, dict(kwargs)))
+        self._maybe_fail("ingest")
+        if self._ingest_answer is not None:
+            return dict(self._ingest_answer)
+        return {
+            "status": "ingested",
+            "source_ref": source_ref,
+            "chunks_total": 1,
+            "chunks_done": 1,
+        }
 
     def status(self):
         self.calls.append(("status",))

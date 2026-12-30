@@ -17,7 +17,6 @@ import pytest
 
 import memrack_core
 from memrack_core.kernel.contracts import SearchRequest
-from memrack_core.ltm.rack import Rack
 from memrack_core.tools import mirror, registry
 from memrack_core.tools.registry import (
     BUILTIN_TOOL_NAMES,
@@ -463,28 +462,33 @@ def test_buffer_read_handler_without_wm_is_an_honest_error():
 # ── memrack_vec_add ──────────────────────────────────────────────────────────
 
 
-class _FakeVec:
-    name = "vec"
-    best_for = ""
-    limits = ""
-    built_in = True
-    search_modes = ()
+class _DaemonLikeClient:
+    """A client shaped like DaemonMemoryClient: NO local rack, only the contract.
 
-    def __init__(self, answer=None, raises=None):
+    `memrack_vec_add` must hand the validated payload to `client.ingest(...)` —
+    reaching for `client.rack` (embedded-only) is exactly the bug this pins.
+    """
+
+    def __init__(self, answer=None):
         self.calls = []
-        self._answer = answer if answer is not None else {"status": "ingested", "chunks": 3}
-        self._raises = raises
+        self._answer = answer if answer is not None else {
+            "status": "queued",
+            "source_ref": "wiki/relay.md",
+            "job_id": 5,
+            "chunks_total": 2,
+            "chunks_done": 0,
+        }
 
-    def add_source(self, **payload):
-        self.calls.append(payload)
-        if self._raises is not None:
-            raise self._raises
+    def ingest(self, source_ref, **kw):
+        self.calls.append((source_ref, kw))
+        if callable(self._answer):
+            return self._answer(source_ref, kw)
         return dict(self._answer)
 
 
-def test_vec_add_delegates_to_the_vec_backend():
-    vec = _FakeVec()
-    client = FakeClient(rack=Rack({"vec": vec}))
+def test_vec_add_delegates_to_the_client_ingest_seam():
+    client = _DaemonLikeClient()
+    assert not hasattr(client, "rack")
     out = _dispatch(
         client,
         "memrack_vec_add",
@@ -492,43 +496,185 @@ def test_vec_add_delegates_to_the_vec_backend():
             "source_ref": "wiki/relay.md",
             "text": "relay port 443",
             "chunk_chars": 900,
+            "chunk_overlap": 40,
             "pages": None,
         },
     )
-    assert out == {"status": "ingested", "chunks": 3}
-    assert vec.calls == [
-        {"source_ref": "wiki/relay.md", "text": "relay port 443", "chunk_chars": 900}
+    assert out == {
+        "status": "queued",
+        "source_ref": "wiki/relay.md",
+        "job_id": 5,
+        "chunks_total": 2,
+        "chunks_done": 0,
+    }
+    assert client.calls == [
+        (
+            "wiki/relay.md",
+            {"text": "relay port 443", "chunk_chars": 900, "chunk_overlap": 40},
+        )
     ]
 
 
-def test_vec_add_refuses_missing_source_ref_and_dual_payload():
-    vec = _FakeVec()
-    client = FakeClient(rack=Rack({"vec": vec}))
+def test_vec_add_filters_arguments_outside_the_schema():
+    client = _DaemonLikeClient()
+    _dispatch(
+        client,
+        "memrack_vec_add",
+        {"source_ref": "r", "path": "/docs/x.md", "bogus": 1, "text": None},
+    )
+    assert client.calls == [("r", {"path": "/docs/x.md"})]
+
+
+def test_vec_add_refuses_missing_source_ref_and_dual_payload_before_the_client():
+    client = _DaemonLikeClient()
     no_ref = _dispatch(client, "memrack_vec_add", {"text": "body"})
-    assert "source_ref" in no_ref["error"]
-    both = _dispatch(client, "memrack_vec_add", {"source_ref": "r", "text": "t", "path": "p"})
+    assert "source_ref" in no_ref["error"] and "hint" in no_ref
+    both = _dispatch(
+        client, "memrack_vec_add", {"source_ref": "r", "text": "t", "path": "p"}
+    )
     assert "exactly ONE" in both["error"]
     neither = _dispatch(client, "memrack_vec_add", {"source_ref": "r"})
     assert "exactly ONE" in neither["error"]
-    assert vec.calls == []
+    assert client.calls == []
 
 
-def test_vec_add_without_a_vec_backend_is_an_honest_error():
-    empty = FakeClient(rack=Rack({}))
-    out = _dispatch(empty, "memrack_vec_add", {"source_ref": "r", "text": "t"})
-    assert "vec backend is not in the rack" in out["error"]
-    assert "hint" in out
-    daemon = FakeClient()   # no rack at all: honest refusal, never an invented store
-    out2 = _dispatch(daemon, "memrack_vec_add", {"source_ref": "r", "text": "t"})
-    assert "vec backend is not in the rack" in out2["error"]
+def test_vec_add_preserves_an_honest_client_error_answer():
+    client = _DaemonLikeClient(
+        answer={
+            "error": "the vec backend is not in the rack (toggle 'vec_in_rack' on "
+            "in the memrack config)",
+            "hint": "client-side hint: memrack_status shows the cards",
+        }
+    )
+    out = _dispatch(client, "memrack_vec_add", {"source_ref": "r", "text": "t"})
+    assert out["error"].startswith("the vec backend is not in the rack")
+    assert out["hint"] == "client-side hint: memrack_status shows the cards"
 
 
-def test_vec_add_engine_failure_is_an_honest_error():
-    vec = _FakeVec(raises=ValueError("pypdf missing"))
-    client = FakeClient(rack=Rack({"vec": vec}))
+def test_vec_add_turns_a_client_ingest_failure_into_an_error_answer():
+    def boom(_ref, _kw):
+        raise ValueError("pypdf missing")
+
+    client = _DaemonLikeClient(answer=boom)
     out = _dispatch(client, "memrack_vec_add", {"source_ref": "r", "text": "t"})
     assert out["error"] == "vec ingest failed: ValueError: pypdf missing"
     assert out["source_ref"] == "r"
+
+
+def test_vec_add_with_a_daemon_client_posts_v1_ingest():
+    from memrack_core.client import DaemonMemoryClient
+    from tests.core.test_client import _Stub
+
+    stub = _Stub(
+        {
+            ("POST", "/v1/ingest"): lambda body, headers: (
+                202,
+                {
+                    "status": "queued",
+                    "source_ref": body["source_ref"],
+                    "job_id": 11,
+                    "chunks_est": 2,
+                    "chunks_total": 2,
+                    "chunks_done": 0,
+                    "queue_len": 1,
+                },
+            )
+        }
+    )
+    try:
+        client = DaemonMemoryClient(stub.url, token="tok-1")
+        assert not hasattr(client, "rack")
+        registry_obj = builtin_registry(client)
+        raw = registry_obj.render(
+            "memrack_vec_add",
+            {
+                "source_ref": "wiki/relay.md",
+                "path": "/daemon-host/docs/relay.md",
+                "chunk_chars": 800,
+                "chunk_overlap": 20,
+            },
+        )
+        answer = json.loads(raw)
+        assert answer == {
+            "status": "queued",
+            "source_ref": "wiki/relay.md",
+            "job_id": 11,
+            "chunks_est": 2,
+            "chunks_total": 2,
+            "chunks_done": 0,
+            "queue_len": 1,
+        }
+        sent = stub.requests[-1]
+        assert (sent["method"], sent["path"]) == ("POST", "/v1/ingest")
+        assert sent["body"] == {
+            "source_ref": "wiki/relay.md",
+            "path": "/daemon-host/docs/relay.md",
+            "chunk_chars": 800,
+            "chunk_overlap": 20,
+        }
+        assert sent["headers"]["authorization"] == "Bearer tok-1"
+    finally:
+        stub.stop()
+
+
+def test_vec_add_with_a_daemon_client_refuses_pages_honestly():
+    from memrack_core.client import DaemonMemoryClient
+    from tests.core.test_client import _Stub
+
+    stub = _Stub({})
+    try:
+        client = DaemonMemoryClient(stub.url)
+        out = _dispatch(
+            client,
+            "memrack_vec_add",
+            {"source_ref": "wiki:doc.pdf", "path": "/x/doc.pdf", "pages": 2},
+        )
+        assert out["error"] == "pages is only supported in embedded mode"
+        assert "hint" in out
+        assert stub.requests == []
+    finally:
+        stub.stop()
+
+
+def test_vec_add_with_a_daemon_client_reports_http_errors_honestly():
+    from memrack_core.client import DaemonMemoryClient
+    from tests.core.test_client import _Stub
+
+    stub = _Stub(
+        {
+            ("POST", "/v1/ingest"): lambda body, headers: (
+                503,
+                {"error": "no ingest backend", "error_kind": "ingest_unavailable"},
+            )
+        }
+    )
+    try:
+        client = DaemonMemoryClient(stub.url)
+        out = _dispatch(client, "memrack_vec_add", {"source_ref": "r", "text": "t"})
+        assert "HTTP 503" in out["error"]
+        assert out["error_kind"] == "daemon_http_error"
+        assert "hint" in out
+        assert "status" not in out
+    finally:
+        stub.stop()
+
+
+def test_vec_add_with_a_degraded_client_never_writes_locally(monkeypatch):
+    from memrack_core.client import DegradedMemoryClient
+    from memrack_core.ltm.backends.vec import VecBackend
+
+    spy = []
+    monkeypatch.setattr(
+        VecBackend,
+        "add_source",
+        lambda self, **payload: spy.append(payload) or {"status": "ingested"},
+    )
+    client = DegradedMemoryClient("http://127.0.0.1:8765")
+    out = _dispatch(client, "memrack_vec_add", {"source_ref": "r", "text": "t"})
+    assert out["error_kind"] == "degraded"
+    assert out["error"]
+    assert "hint" in out
+    assert spy == [], "degraded mode must not touch any local vec backend"
 
 
 # ── memrack_dock ─────────────────────────────────────────────────────────────
@@ -716,6 +862,65 @@ def yaml_load(path):
     import yaml
 
     return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+
+
+# ── audit: dock + card_review are local host-profile operations ──────────────
+
+
+def test_dock_list_works_with_a_daemon_client_without_touching_it(monkeypatch, tmp_path):
+    """Audit contract-lock: `memrack_dock` reads the local host profile only.
+
+    The docking machine never goes over the daemon store and never reaches for
+    `client.rack`: a DaemonMemoryClient is inert here — no HTTP, no store.
+    """
+    from memrack_core.client import DaemonMemoryClient
+    from tests.core.test_client import _closed_port_url
+
+    client = DaemonMemoryClient(_closed_port_url())
+    assert not hasattr(client, "rack")
+    touched = []
+    monkeypatch.setattr(
+        client, "_request_json", lambda *a, **k: touched.append(a) or {}
+    )
+    out = _dispatch(
+        client,
+        "memrack_dock",
+        {"action": "list"},
+        hermes_home=str(tmp_path),
+        offers=[],
+    )
+    assert out == {"offers": [], "cards": []}
+    assert touched == []
+
+
+def test_card_review_works_with_a_daemon_client_without_touching_it(
+    monkeypatch, tmp_path
+):
+    """Audit contract-lock: `memrack_card_review` writes the local card file only."""
+    from memrack_core.client import DaemonMemoryClient
+    from tests.core.test_client import _closed_port_url
+
+    client = DaemonMemoryClient(_closed_port_url())
+    assert not hasattr(client, "rack")
+    touched = []
+    monkeypatch.setattr(
+        client, "_request_json", lambda *a, **k: touched.append(a) or {}
+    )
+    dock_dir = _dock_dir(tmp_path)
+    card = dock_dir / "fakesvc.yaml"
+    card.write_text(
+        "name: fakesvc\ndraft: true\nbest_for: ''\nlimits: ''\nmirror_decision: mirror\n",
+        encoding="utf-8",
+    )
+    out = _dispatch(
+        client,
+        "memrack_card_review",
+        {"backend": "fakesvc", "best_for": "recall of facts", "limits": "text only"},
+        hermes_home=str(tmp_path),
+    )
+    assert out["status"] == "reviewed"
+    assert yaml_load(card)["best_for"] == "recall of facts"
+    assert touched == []
 
 
 # ── memrack_import ───────────────────────────────────────────────────────────

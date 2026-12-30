@@ -286,7 +286,7 @@
   "Memory Maintenance — turn complete → decay tick (always) → refresh via fresh hits → ingest trigger → telemetry",
   "MCP Tools (third-party agent) — Codex/Claude connects to the daemon MCP endpoint: tools/list shows the same registry, tools/call → service layer → LTM search flow",
   "Tool Mirror (docked catalog provider) — CatalogProxyBackend in the rack; tools mirrored under the 64-cap namechain, calls dispatch back to the provider's original tool",
-  "Ingest (vec async) — source_ref → ingest_jobs → worker (atomic claim) → chunks + checkpoint (fingerprint) → mode=vec"
+  "Ingest (vec async) — memrack_vec_add → client.ingest (embedded vec add_source / daemon POST /v1/ingest) → ingest_jobs → worker (atomic claim) → chunks + checkpoint (fingerprint) → mode=vec"
 ];
   const STEPS = {
   "0": [
@@ -387,6 +387,16 @@
       "node": "ingest",
       "module": "ingest · worker ownership",
       "text": "The worker lives where the store owner lives: daemon/jobs.py in daemon mode, the embedded client otherwise — never two workers."
+    },
+    {
+      "node": "tools",
+      "module": "tools · memrack_vec_add",
+      "text": "Ingest in both modes goes through one seam: memrack_vec_add → client.ingest(...). Embedded: LocalMemoryClient.ingest uses its own rack's vec add_source (path resolved on the plugin host). Daemon: DaemonMemoryClient.ingest → POST /v1/ingest (path resolved on the daemon host)."
+    },
+    {
+      "node": "ingest",
+      "module": "ingest · jobs",
+      "text": "Daemon mode: POST /v1/ingest answers 202 with the queued job (status=queued, job_id, chunks_total/chunks_done, queue_len); the daemon's jobs worker (daemon/jobs.py) embeds batch-wise with checkpoints — GET /v1/jobs/<id> polls it. Degraded: honest error, no local ersatz write."
     }
   ],
   "2": [
@@ -587,18 +597,23 @@
   "7": [
     {
       "node": "tools",
-      "module": "tools · registry",
-      "text": "Tool memrack_vec_add (or backend.add_source) with source_ref + path/text."
+      "module": "tools · memrack_vec_add",
+      "text": "Tool memrack_vec_add validates source_ref + exactly ONE of text/path (None options omitted, pages is pdf-only) and calls client.ingest(...) — the handler never touches a rack or a store itself."
+    },
+    {
+      "node": "client",
+      "module": "MemoryClient · ingest",
+      "text": "The store-owner seam: LocalMemoryClient.ingest takes the vec backend from its OWN rack → add_source (embedded: path resolved on the plugin host); DaemonMemoryClient.ingest posts /v1/ingest with Bearer (path sent unchanged and resolved on the daemon host, never opened locally; pages → honest error 'pages is only supported in embedded mode'); Degraded answers an honest error — no local ersatz write."
     },
     {
       "node": "ingest",
       "module": "ingest · enqueue",
-      "text": "ltm/ingest.enqueue: ingest_jobs row (queued), old checkpoint cleared; re-ingest replaces per source_ref."
+      "text": "Embedded sync: vec.add_source chunks + embeds and answers status=ingested (chunks_total == chunks_done). Queued (embedded above 64 chunks with vec_ingest_async, or daemon): ltm/ingest.enqueue writes the ingest_jobs row (queued), old checkpoint cleared; re-ingest replaces per source_ref."
     },
     {
       "node": "daemonApi",
       "module": "daemon · jobs worker",
-      "text": "Worker (daemon/jobs.py in daemon mode, embedded client otherwise): claim is atomic (state='queued' recheck in the UPDATE); stuck law: worker_live OR age > STALE_RUNNING_S."
+      "text": "POST /v1/ingest → 202 + queued job answer (job_id, chunks_total/chunks_done, queue_len). Worker (daemon/jobs.py in daemon mode, embedded client otherwise): claim is atomic (state='queued' recheck in the UPDATE); stuck law: worker_live OR age > STALE_RUNNING_S."
     },
     {
       "node": "backends",
@@ -651,13 +666,13 @@
   "client": [
     "MemoryClient",
     "runtime · L3 · built",
-    "memrack_core/client.py (901 Z.): MemoryClient contract + LocalMemoryClient (in-process, owns the rack, WM ops and ingest worker) + DaemonMemoryClient (HTTP, no store access) + resolve(home, config) — the one mode resolution: loopback GET /health ok ⇒ ('daemon', url); configured but unreachable ⇒ degraded (no silent local fallback); no daemon config ⇒ embedded.",
+    "memrack_core/client.py: MemoryClient contract (search/write/ingest/get/status/close) + LocalMemoryClient (in-process, owns the rack, WM ops and ingest worker) + DaemonMemoryClient (HTTP, no store access; ingest → POST /v1/ingest) + DegradedMemoryClient + resolve(home, config) — the one mode resolution: loopback GET /health ok ⇒ ('daemon', url); configured but unreachable ⇒ degraded (no silent local fallback); no daemon config ⇒ embedded. ingest: the store-owner seam — embedded resolves path on the plugin host, daemon on the daemon host; pages refuses honestly in daemon mode.",
     "Docking: memrack_core/client.py; plugins ask only resolve()/make_client()."
   ],
   "tools": [
     "tools · registry",
     "interface · L4 · built",
-    "memrack_core/tools/registry.py (854 Z.): ToolSpec(name, description, params_schema, handler) + the 8 built-in tools (memrack_search, memrack_write, memrack_status, memrack_import, memrack_dock, memrack_vec_add, memrack_buffer_read, memrack_card_review) with compatible wire shapes. Front-ends are thin exporters: Hermes schemas, MCP tools/list, REST /v1/tools.",
+    "memrack_core/tools/registry.py: ToolSpec(name, description, params_schema, handler) + the 8 built-in tools (memrack_search, memrack_write, memrack_status, memrack_import, memrack_dock, memrack_vec_add, memrack_buffer_read, memrack_card_review) with compatible wire shapes. memrack_vec_add hands the validated payload to client.ingest(...) — no rack access in the tool layer; dock/card_review are local host-profile operations. Front-ends are thin exporters: Hermes schemas, MCP tools/list, REST /v1/tools.",
     "Docking: memrack_core/tools/registry.py; exporters in memrack_hermes and daemon/."
   ],
   "namechain": [
@@ -795,7 +810,7 @@
   "ingest": [
     "ingest",
     "LTM · L1 · built",
-    "memrack_core/ltm/ingest.py (823 Z.): ingest_jobs queue — enqueue, atomic claim (state recheck in the UPDATE), worker with checkpoints/resume, chunk-manifest fingerprint, unified stuck law (worker_live / STALE_RUNNING_S), replacement per source_ref.",
+    "memrack_core/ltm/ingest.py: ingest_jobs queue — enqueue, atomic claim (state recheck in the UPDATE), worker with checkpoints/resume, chunk-manifest fingerprint, unified stuck law (worker_live / STALE_RUNNING_S), replacement per source_ref. Driven through the client seam: embedded LocalMemoryClient.ingest → vec.add_source; daemon DaemonMemoryClient.ingest → POST /v1/ingest → daemon/jobs.py.",
     "Docking: memrack_core/ltm/ingest.py."
   ],
   "docking": [

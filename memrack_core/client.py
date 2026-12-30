@@ -271,9 +271,12 @@ class MemoryClient(ABC):
     Result shapes are the kernel contracts: `search` -> SearchAnswer wire dict
     (full `ANSWER_FIELDS` shape in every case, errors as `error`/`error_kind`),
     `write` -> backend write result dict (`{"error": ...}` on failure),
-    `get` -> the fact dict or None (failures raise ClientError — there is no
-    error slot in its return type), `status` -> the status dict (mode, url, ok,
-    error, error_kind, rack, telemetry, load_errors).
+    `ingest` -> the store owner's verbatim ingest answer (`status:
+    ingested|queued`, `job_id`, `chunks_total/chunks_done`) or an honest error
+    dict (`{"error": ..., "hint": ...}`), `get` -> the fact dict or None
+    (failures raise ClientError — there is no error slot in its return type),
+    `status` -> the status dict (mode, url, ok, error, error_kind, rack,
+    telemetry, load_errors).
     """
 
     @property
@@ -293,6 +296,29 @@ class MemoryClient(ABC):
     @abstractmethod
     def write(self, kind: str, content: str, **kw: Any) -> dict[str, Any]:
         """Write one atomic fact -> backend result dict or error dict."""
+
+    @abstractmethod
+    def ingest(
+        self,
+        source_ref: str,
+        *,
+        text: str | None = None,
+        path: str | None = None,
+        chunk_chars: int | None = None,
+        chunk_overlap: int | None = None,
+        pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Ingest one document into the vec corpus -> owner's answer or error dict.
+
+        `source_ref` is mandatory and exactly ONE of `text`/`path` carries the
+        document; `None` keyword arguments are omitted. The operation belongs to
+        the store owner: embedded answers `status: ingested|queued` with
+        `chunks_total/chunks_done` (and `job_id` when queued), the daemon
+        queues a persistent job over `POST /v1/ingest`. `path` is resolved by
+        the STORE OWNER — embedded: the host of this plugin; daemon: the host
+        of the daemon (the path string is sent unchanged, never opened
+        locally). Errors keep the tool-compatible shape `{"error", "hint"}`.
+        """
 
     @abstractmethod
     def get(self, target: str, **kw: Any) -> dict[str, Any] | None:
@@ -339,6 +365,51 @@ class MemoryClient(ABC):
 
 
 _WRITE_KWARGS = ("tags", "backend", "session_id", "default_backend", "target_hint")
+
+_INGEST_SOURCE_HINT = "text OR path carries the document itself"
+_INGEST_DUAL_HINT = "pass the document as text or as a file path"
+
+
+def _ingest_validation_error(
+    source_ref: Any, text: Any, path: Any
+) -> dict[str, Any] | None:
+    """Shared ingest argument check -> tool-compatible error dict or None."""
+    if not str(source_ref or "").strip():
+        return {
+            "error": "source_ref required (a stable reading reference, e.g. the "
+            "wiki path or file path of the document)",
+            "hint": _INGEST_SOURCE_HINT,
+        }
+    if (text is None) == (path is None):
+        return {
+            "error": "exactly ONE of text/path is required",
+            "hint": _INGEST_DUAL_HINT,
+        }
+    return None
+
+
+def _ingest_payload(
+    source_ref: Any,
+    *,
+    text: Any,
+    path: Any,
+    chunk_chars: Any,
+    chunk_overlap: Any,
+    pages: Any = None,
+) -> dict[str, Any]:
+    """The wire payload: source_ref plus whichever options are not None."""
+    payload: dict[str, Any] = {"source_ref": str(source_ref).strip()}
+    if text is not None:
+        payload["text"] = text
+    if path is not None:
+        payload["path"] = path
+    if chunk_chars is not None:
+        payload["chunk_chars"] = chunk_chars
+    if chunk_overlap is not None:
+        payload["chunk_overlap"] = chunk_overlap
+    if pages is not None:
+        payload["pages"] = pages
+    return payload
 
 
 def _candidates_from_cards(cards: Any) -> list[tuple[str, str]]:
@@ -451,6 +522,10 @@ class DaemonMemoryClient(MemoryClient):
     - `POST /v1/write`   body = `{"kind", "content", ...write kwargs}`
       (`tags`, `backend`, `session_id`, `default_backend`, `target_hint`);
       answer = the backend write result dict
+    - `POST /v1/ingest`  body = `{"source_ref", "text"|"path", "chunk_chars",
+      "chunk_overlap"}` (None options omitted); answer = the queued job dict
+      (`status: queued`, `job_id`, `chunks_total/chunks_done`); `path` is
+      resolved on the DAEMON host (sent unchanged, never opened locally)
     - `POST /v1/get`     body = `{"target"[, "backend"]}`; answer = the entry
       object or JSON `null`
     - `GET  /v1/status`  answer = a status object (mode/url/ok/rack/telemetry)
@@ -641,6 +716,59 @@ class DaemonMemoryClient(MemoryClient):
             }
         return dict(result)
 
+    def ingest(
+        self,
+        source_ref: str,
+        *,
+        text: str | None = None,
+        path: str | None = None,
+        chunk_chars: int | None = None,
+        chunk_overlap: int | None = None,
+        pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Queue one ingest job on the daemon (`POST /v1/ingest`, 202 + job answer).
+
+        The daemon is the store owner: it resolves `path` on ITS host (the path
+        string is sent unchanged and never opened locally) and its ingest worker
+        owns the job. The answer is the daemon's queued job dict verbatim
+        (`status: queued`, `job_id`, `chunks_total/chunks_done`, `queue_len`).
+        `pages` is not persisted by the daemon ingest queue (`_INGEST_FIELDS`),
+        so it refuses honestly instead of silently dropping it. HTTP/transport
+        failures answer an honest error dict (`error`, `error_kind`, `hint`).
+        """
+        self._check_open()
+        invalid = _ingest_validation_error(source_ref, text, path)
+        if invalid is not None:
+            return invalid
+        if pages is not None:
+            return {
+                "error": "pages is only supported in embedded mode",
+                "hint": "the daemon ingest queue does not persist pages — drop "
+                "the pages argument or run the plugin embedded",
+            }
+        payload = _ingest_payload(
+            source_ref,
+            text=text,
+            path=path,
+            chunk_chars=chunk_chars,
+            chunk_overlap=chunk_overlap,
+        )
+        try:
+            result = self._request_json("POST", "/v1/ingest", payload)
+        except ClientError as exc:
+            return {
+                "error": str(exc),
+                "error_kind": exc.kind,
+                "hint": "the daemon is the store owner — the ingest job was not "
+                "accepted; nothing was written locally",
+            }
+        if not isinstance(result, Mapping):
+            return {
+                "error": "daemon /v1/ingest answered a non-object body",
+                "error_kind": "daemon_bad_response",
+            }
+        return dict(result)
+
     def get(self, target: str, *, backend: str | None = None) -> dict[str, Any] | None:
         """Resolve one target through the daemon; failures raise (no silent None)."""
         self._check_open()
@@ -734,6 +862,23 @@ class DegradedMemoryClient(MemoryClient):
         return _error_answer(request, self._reason, self._ERROR_KIND, hint=self._HINT)
 
     def write(self, kind: str, content: str, **kw: Any) -> dict[str, Any]:
+        return {"error": self._reason, "error_kind": self._ERROR_KIND, "hint": self._HINT}
+
+    def ingest(
+        self,
+        source_ref: str,
+        *,
+        text: str | None = None,
+        path: str | None = None,
+        chunk_chars: int | None = None,
+        chunk_overlap: int | None = None,
+        pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Honest error: the configured daemon is unreachable, no local fallback.
+
+        Never an ersatz local write: the store owner (the daemon) is down, so an
+        embedded vec ingest here would open a second store (split-brain).
+        """
         return {"error": self._reason, "error_kind": self._ERROR_KIND, "hint": self._HINT}
 
     def get(self, target: str, **kw: Any) -> dict[str, Any] | None:
@@ -928,6 +1073,57 @@ class LocalMemoryClient(MemoryClient):
             if isinstance(default_backend, str) and default_backend.strip():
                 kwargs["default_backend"] = default_backend.strip()
         return write_fact(backends, cards, kind=kind, content=content, **kwargs)
+
+    def ingest(
+        self,
+        source_ref: str,
+        *,
+        text: str | None = None,
+        path: str | None = None,
+        chunk_chars: int | None = None,
+        chunk_overlap: int | None = None,
+        pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Ingest one document into the embedded vec corpus (this process owns the store).
+
+        The vec backend is taken from THIS client's rack and `path` is resolved
+        on THIS host (the embedded store owner = the plugin host). The answer is
+        the backend's verbatim answer — `status: ingested` with
+        `chunks_total == chunks_done` when the import finished, `status: queued`
+        with `job_id` when the ingest worker took the job — or an honest error
+        dict (`{"error", "hint"}`): no vec backend in the rack, invalid
+        arguments, or an engine failure (`vec ingest failed: ...`).
+        """
+        rack = self.rack
+        backends, _cards = rack_parts(rack)
+        invalid = _ingest_validation_error(source_ref, text, path)
+        if invalid is not None:
+            return invalid
+        engine = backends.get("vec")
+        if engine is None or not callable(getattr(engine, "add_source", None)):
+            return {
+                "error": "the vec backend is not in the rack (toggle 'vec_in_rack' "
+                "on in the memrack config)",
+                "hint": "memrack_status shows the cards",
+            }
+        payload = _ingest_payload(
+            source_ref,
+            text=text,
+            path=path,
+            chunk_chars=chunk_chars,
+            chunk_overlap=chunk_overlap,
+            pages=pages,
+        )
+        try:
+            out = engine.add_source(**payload)
+        except Exception as exc:
+            return {
+                "error": f"vec ingest failed: {type(exc).__name__}: {exc}",
+                "source_ref": payload.get("source_ref"),
+            }
+        if isinstance(out, Mapping):
+            return dict(out)
+        return {"result": out}
 
     def get(self, target: str, *, backend: str | None = None) -> dict[str, Any] | None:
         """Resolve one target through the backend `get` (first non-None answer)."""
