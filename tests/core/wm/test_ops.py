@@ -328,7 +328,7 @@ def test_wm_imports_only_kernel_and_stdlib():
 def test_wm_package_export_surface():
     import memrack_core.wm as wm
 
-    assert wm.__all__ == ["pinboard", "recall", "selection", "ops"]
+    assert wm.__all__ == ["pinboard", "recall", "recall_scheduler", "selection", "ops"]
     for name in wm.__all__:
         assert getattr(wm, name) is not None
 

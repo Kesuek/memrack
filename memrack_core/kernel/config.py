@@ -15,6 +15,18 @@ CONFIG_SCHEMA: int = 1
 LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 MAX_UNKNOWN: int = 64
 
+# wm.recall_backends: per-backend bounded queue + cooldown after a finished search.
+RECALL_QUEUE_MAX: int = 32
+RECALL_COOLDOWN_MAX_S: float = 3600.0
+RECALL_ENTRY_KEYS: tuple[str, ...] = ("queue", "cooldown_s")
+DEFAULT_RECALL_BACKENDS: dict[str, dict[str, Any]] = {
+    "base-db": {"queue": 5, "cooldown_s": 0.0},
+    "state-episodic": {"queue": 2, "cooldown_s": 10.0},
+    "wiki": {"queue": 1, "cooldown_s": 5.0},
+    "vec": {"queue": 2, "cooldown_s": 30.0},
+    "default": {"queue": 1, "cooldown_s": 10.0},
+}
+
 _LOG = get_logger("kernel.config")
 
 _TRUE_WORDS: tuple[str, ...] = ("true", "1", "yes", "on")
@@ -28,6 +40,11 @@ class ConfigError(ValueError):
 
 class _InvalidValue(Exception):
     """Interne Marke: Wert ist nicht koerzierbar."""
+
+
+def _default_recall_backends() -> dict[str, dict[str, Any]]:
+    """Fresh copy of the default `wm.recall_backends` table (never shared between configs)."""
+    return {name: dict(entry) for name, entry in DEFAULT_RECALL_BACKENDS.items()}
 
 
 @dataclass
@@ -67,6 +84,9 @@ class WmConfig:
     hint_keyword_max_len: int = 40
     recall_budget_s: float = 2.0
     recall_limit: int = 8
+    recall_backends: dict[str, dict[str, Any]] = field(
+        default_factory=_default_recall_backends
+    )
 
 
 @dataclass
@@ -288,6 +308,9 @@ def _build_section(
             continue
         raw = data[name]
         dotted = f"{prefix}.{name}"
+        if name == "recall_backends":
+            setattr(section, name, _coerce_recall_backends(raw, dotted, warnings, strict))
+            continue
         default = f.default
         if name == "backend":
             setattr(section, name, _coerce_optional_name(raw, dotted, warnings, strict))
@@ -341,6 +364,102 @@ def _coerce_optional_name(
         raise ConfigError(f"{dotted}: invalid name {raw!r}")
     warnings.append(f"{dotted}: invalid name {raw!r} (default None used)")
     return None
+
+
+def _coerce_recall_backends(
+    raw: Any, dotted: str, warnings: list[str], strict: bool
+) -> dict[str, dict[str, Any]]:
+    """Validate `wm.recall_backends` against the default table.
+
+    Entries override the matching default entry; entries not listed keep their default.
+    Unknown backend names are dropped (fail-closed in strict mode), invalid queue/cooldown
+    values fall back to the effective default for that backend (the `default` entry for
+    backends without a default row), unknown entry keys are ignored with a warning.
+    """
+    table = _default_recall_backends()
+    if not isinstance(raw, Mapping):
+        if strict:
+            raise ConfigError(f"{dotted}: must be an object, got {type(raw).__name__}")
+        warnings.append(f"{dotted}: invalid value {raw!r} (defaults used)")
+        return table
+    for key, entry in raw.items():
+        try:
+            name = paths.safe_name(key, what="backend")
+        except paths.InvalidNameError:
+            if strict:
+                raise ConfigError(f"{dotted}: invalid backend name {key!r}") from None
+            warnings.append(f"{dotted}: dropped invalid backend name {key!r}")
+            continue
+        base = table.get(name, table["default"])
+        if not isinstance(entry, Mapping):
+            if strict:
+                raise ConfigError(
+                    f"{dotted}.{name}: must be an object, got {type(entry).__name__}"
+                )
+            warnings.append(f"{dotted}.{name}: invalid value {entry!r} (default {base!r} used)")
+            table[name] = dict(base)
+            continue
+        merged = dict(base)
+        for sub_key, value in entry.items():
+            if sub_key not in RECALL_ENTRY_KEYS:
+                if strict:
+                    raise ConfigError(f"{dotted}.{name}: unknown key {sub_key!r}")
+                warnings.append(f"{dotted}.{name}: unknown key {sub_key!r} (ignored)")
+                continue
+            if sub_key == "queue":
+                merged["queue"] = _coerce_recall_queue(
+                    value, f"{dotted}.{name}.queue", base["queue"], warnings, strict
+                )
+            else:
+                merged["cooldown_s"] = _coerce_recall_cooldown(
+                    value, f"{dotted}.{name}.cooldown_s", base["cooldown_s"], warnings, strict
+                )
+        table[name] = merged
+    return table
+
+
+def _coerce_recall_queue(
+    raw: Any, dotted: str, default: int, warnings: list[str], strict: bool
+) -> int:
+    try:
+        value = _coerce_int(raw)
+    except _InvalidValue:
+        if strict:
+            raise ConfigError(f"{dotted}: invalid value {raw!r}") from None
+        warnings.append(f"{dotted}: invalid value {raw!r} (default {default!r} used)")
+        return default
+    if value < 0 or value > RECALL_QUEUE_MAX:
+        if strict:
+            raise ConfigError(f"{dotted}: value {value!r} out of range [0, {RECALL_QUEUE_MAX}]")
+        warnings.append(
+            f"{dotted}: value {value!r} out of range [0, {RECALL_QUEUE_MAX}] "
+            f"(default {default!r} used)"
+        )
+        return default
+    return value
+
+
+def _coerce_recall_cooldown(
+    raw: Any, dotted: str, default: float, warnings: list[str], strict: bool
+) -> float:
+    try:
+        value = _coerce_float(raw)
+    except _InvalidValue:
+        if strict:
+            raise ConfigError(f"{dotted}: invalid value {raw!r}") from None
+        warnings.append(f"{dotted}: invalid value {raw!r} (default {default!r} used)")
+        return default
+    if value < 0.0 or value > RECALL_COOLDOWN_MAX_S:
+        if strict:
+            raise ConfigError(
+                f"{dotted}: value {value!r} out of range [0.0, {RECALL_COOLDOWN_MAX_S}]"
+            )
+        warnings.append(
+            f"{dotted}: value {value!r} out of range [0.0, {RECALL_COOLDOWN_MAX_S}] "
+            f"(default {default!r} used)"
+        )
+        return default
+    return value
 
 
 def _clamp_ltm(ltm: LtmConfig, warnings: list[str], strict: bool) -> None:
